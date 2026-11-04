@@ -3,8 +3,14 @@
     python run_paper.py                      # config pairs, forever
     python run_paper.py --pairs BTCUSDT ETHUSDT --interval 15m --steps 10
     python run_paper.py --metrics-port 8000  # expose Prometheus metrics
+    python run_paper.py --experimental       # unvalidated strategies, separate ledger
 
-Shares its ledger with the Streamlit app (state/paper/paper_ledger.json);
+Default (validated) mode takes entries only from strategies approved by
+validation (core.selection). Today none is, so it only manages open positions.
+--experimental trades unapproved strategies into state/paper_experimental;
+those results are labelled and are not evidence of an edge.
+
+Shares its ledger with the Streamlit app (state/paper or state/paper_experimental);
 a lock file stops both writing at the same time. Stop with Ctrl+C.
 """
 from __future__ import annotations
@@ -19,7 +25,10 @@ APP_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_ROOT)
 
 from core.core_data import get_client  # noqa: E402
-from core.paper_trader import LedgerBusy, LedgerCorrupt, PaperTrader  # noqa: E402
+from core.paper_trader import LedgerBusy, LedgerCorrupt, LedgerModeMismatch, PaperTrader  # noqa: E402
+from core.ml_filter import load_bundle  # noqa: E402
+from core.strategy_approval import (APPROVED, EXPERIMENTAL, paper_state_dir, resolve_ml_bundle,  # noqa: E402
+                                    strategy_status)
 from core.trade_execution import LIVE_TRADING_LOCKED, PaperExecutor  # noqa: E402
 from utils.config import load_config, build_settings  # noqa: E402
 
@@ -35,6 +44,8 @@ def parse_args(argv=None):
     p.add_argument("--steps", type=int, default=0, help="0 = run forever")
     p.add_argument("--every", type=int, help="seconds between steps (default: config paper_refresh_seconds)")
     p.add_argument("--metrics-port", type=int, default=0)
+    p.add_argument("--experimental", action="store_true",
+                   help="trade unvalidated strategies in the separate experimental ledger (not evidence)")
     return p.parse_args(argv)
 
 
@@ -62,6 +73,15 @@ def main(argv=None) -> int:
     overrides = {k: v for k, v in (("interval", args.interval), ("strategy", args.strategy)) if v}
     overrides["kill_switch_file"] = os.path.join(STATE_DIR, "KILL_SWITCH")
     _, settings = build_settings(cfg, args.profile, overrides)
+    settings.mode = EXPERIMENTAL if args.experimental else APPROVED
+    status = strategy_status(settings.strategy)
+    logging.info("Strategy '%s' validation status: %s. %s", settings.strategy, status.label, status.summary)
+    if settings.mode == EXPERIMENTAL:
+        logging.warning("EXPERIMENTAL paper account: entries from unvalidated strategies; results are kept in %s "
+                        "and are not evidence of an edge", paper_state_dir(STATE_DIR, EXPERIMENTAL))
+    else:
+        logging.info("Validated-only paper account: entries need an approval from validation; open positions "
+                     "are always managed")
     pairs = args.pairs or cfg.trading_pairs
     every = args.every or int(cfg.trading.get("paper_refresh_seconds", 60))
     client = get_client()
@@ -72,31 +92,36 @@ def main(argv=None) -> int:
         markets = None
     executor = PaperExecutor(settings.fee_rate, settings.slippage_pct, markets=markets,
                              min_notional=settings.risk.min_notional)
-    bundle = None
-    if settings.use_ml:
-        from core.ml_filter import load_bundle
-        bundle = load_bundle(os.path.join(STATE_DIR, "ml_filter.pkl"))
-        if bundle is None:
-            logging.warning("ml.enabled is true but no compatible model found; running without ML gate")
-            settings.use_ml = False
-    trader = PaperTrader(settings, os.path.join(STATE_DIR, "paper"),
-                         price_fn=lambda p: float(client.get_ticker(p)["last"]), executor=executor, ml_bundle=bundle)
+    want_ml = bool(settings.use_ml)
+    ml = resolve_ml_bundle(settings.mode, want_ml, lambda: load_bundle(os.path.join(STATE_DIR, "ml_filter.pkl")))
+    if want_ml:   # same rule as the Streamlit app
+        (logging.info if ml.status == "validated" else logging.warning)("ML filter: %s", ml.reason)
+    settings.use_ml, bundle = ml.use_ml, ml.bundle
+    try:
+        trader = PaperTrader(settings, paper_state_dir(STATE_DIR, settings.mode),
+                             price_fn=lambda p: float(client.get_ticker(p)["last"]), executor=executor,
+                             ml_bundle=bundle)
+    except (LedgerCorrupt, LedgerModeMismatch) as exc:
+        logging.critical("%s. Stopping.", exc)
+        return 1
     gauges = start_metrics(args.metrics_port) if args.metrics_port else None
-    logging.info("Paper trading %s on %s every %ss (profile %s, strategy %s)", pairs, settings.interval, every,
-                 args.profile or cfg.profile, settings.strategy)
+    logging.info("Paper trading %s on %s every %ss (profile %s, strategy %s, %s account)", pairs, settings.interval,
+                 every, args.profile or cfg.profile, settings.strategy, settings.mode)
     n = 0
     try:
         while True:
             try:
                 for d in trader.step(pairs):
-                    if d["action"] not in ("WAIT", "HOLD"):
+                    if d["action"] in ("UNPRICED", "HALT", "ERROR", "SELL_FAILED"):
+                        logging.error("%s %s: %s", d["pair"], d["action"], d["reason"])
+                    elif d["action"] not in ("WAIT", "HOLD"):
                         logging.info("%s %s: %s", d["pair"], d["action"], d["reason"])
                 issues = trader.reconcile()
                 if issues:
                     logging.error("ledger reconciliation problems: %s", issues)
                 m = trader.metrics()
-                logging.info("equity %.2f (%.2f%%), open %d, trades %d", m["equity"], m["total_return_pct"],
-                             m["open_positions"], m["trades"])
+                logging.info("equity %.2f (%.2f%%)%s, open %d, trades %d", m["equity"], m["total_return_pct"],
+                             "" if m["equity_reliable"] else " STALE PRICES", m["open_positions"], m["trades"])
                 if gauges:
                     for k in ("equity", "cash", "open_positions", "trades", "unrealised_pnl"):
                         gauges[k].set(m[k])

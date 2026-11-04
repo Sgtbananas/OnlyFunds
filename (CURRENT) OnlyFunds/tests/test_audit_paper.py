@@ -147,10 +147,15 @@ def test_network_interruption_then_recovery(tmp_path):
     t.price_fn = lambda p: (_ for _ in ()).throw(requests.ConnectionError("down")) if down["on"] else m.price(p)
     before = dict(t.ledger["positions"])
     outs = run(t, m, 5)
-    assert all(d["action"] == "ERROR" for d in outs)
+    # Open position, no candles and no price: kept (DATA_ERROR), alerted once (UNPRICED), never sold blind.
+    assert {d["action"] for d in outs} == {"DATA_ERROR", "UNPRICED"}
+    assert sum(d["action"] == "UNPRICED" for d in outs) == 1
     assert t.ledger["positions"].keys() == before.keys()
     assert t.reconcile() == []
     down["on"] = False
+    first = t.step(["SYN"])   # recovery: either marked to market again, or closed by the missed bars
+    assert t.ledger["unpriced"] == {}
+    assert any(d["action"] == "PRICED" for d in first) or "SYN" not in t.ledger["positions"]
     run(t, m, 50)
     assert t.reconcile() == []
 

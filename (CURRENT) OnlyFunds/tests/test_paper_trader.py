@@ -40,6 +40,8 @@ class Market:
 
 
 def make(tmp_path, market, executor=None, **kw):
+    # Mechanics tests: experimental mode (no approval gate). The gate is tested in test_paper_safety.py.
+    kw.setdefault("mode", "experimental")
     s = PaperSettings(interval="5m", lookback=400, risk=RiskLimits(kill_switch_file=str(tmp_path / "KS"),
                                                                     max_drawdown_pct=0.5, max_daily_loss_pct=0.5,
                                                                     max_cost_to_risk=10.0), # mechanics test on 5m data: cost filter off

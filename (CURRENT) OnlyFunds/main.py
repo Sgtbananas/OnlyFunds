@@ -5,6 +5,7 @@ PAPER TRADING ONLY. Live order placement is locked in code
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -31,14 +32,17 @@ from core.coinex_client import INTERVAL_MAP, CoinExError, top_usdt_markets
 from core.core_data import fetch_klines, get_client, normalize_ohlcv
 from core.core_signals import STRATEGY_NAMES, generate_signals
 from core.ml_filter import load_bundle, train_filter
-from core.paper_trader import LedgerBusy, LedgerCorrupt, PaperTrader, quarantine_ledger
+from core.paper_trader import LedgerBusy, LedgerCorrupt, LedgerModeMismatch, PaperTrader, quarantine_ledger
+from core.risk_manager import RiskManager
+from core.selection import load_approvals
+from core.strategy_approval import (APPROVED, EXPERIMENTAL, ml_bundle_problem, ml_bundle_status, ml_evidence_summary,
+                                    paper_state_dir, resolve_ml_bundle, strategy_status)
 from core.trade_execution import LIVE_TRADING_LOCKED, PaperExecutor
 from utils.config import PROFILES, Config, build_settings
 from utils.helpers import BLACKLISTED_TOKENS
 
 STATE_DIR = os.environ.get("OF2_STATE_DIR") or os.path.join(APP_ROOT, "state")
-PAPER_DIR = os.path.join(STATE_DIR, "paper")
-LOG_DIR = os.path.join(APP_ROOT, "logs")
+LOG_DIR = os.environ.get("OF2_LOG_DIR") or os.path.join(APP_ROOT, "logs")   # tests point this at a temp folder
 BACKTEST_RESULTS_FILE = os.path.join(STATE_DIR, "backtest_results.json")
 ML_MODEL_PATH = os.path.join(STATE_DIR, "ml_filter.pkl")
 KILL_SWITCH_FILE = os.path.join(STATE_DIR, "KILL_SWITCH")
@@ -94,6 +98,24 @@ def cached_markets() -> tuple:
         return {}, f"{type(exc).__name__}: {exc}"
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def cached_strategy_status(name: str) -> tuple:
+    """(approved, label, summary). Approval comes only from core.selection (validated v2 runs)."""
+    try:
+        status = strategy_status(name)
+        return status.approved, status.label, status.summary
+    except Exception as exc:
+        return False, "NOT APPROVED", f"validation status unavailable ({type(exc).__name__}: {exc})"
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cached_approval_count() -> int:
+    try:
+        return len(load_approvals())
+    except Exception:
+        return 0
+
+
 def live_price(pair: str) -> float:
     return float(get_client().get_ticker(pair)["last"])
 
@@ -123,6 +145,9 @@ strategy = st.sidebar.selectbox("Strategy", STRATEGY_NAMES,
                                 if tcfg.get("strategy", "auto") in STRATEGY_NAMES else 0,
                                 help="auto = pick by market regime: trend-up → trend following, "
                                      "range → mean reversion, high vol → stacked, down-trend → stand aside.")
+strategy_ok, strategy_label, strategy_summary = cached_strategy_status(strategy)
+(st.sidebar.success if strategy_ok else st.sidebar.warning)(
+    f"Validation status of '{strategy}': **{strategy_label}**. {strategy_summary}")
 interval = st.sidebar.selectbox("Candle interval", INTERVALS,
                                 index=INTERVALS.index(cfg.default_interval) if cfg.default_interval in INTERVALS else 1)
 
@@ -303,14 +328,27 @@ with tab_bt:
 
 
 # ================================================================== PAPER
-def make_trader() -> PaperTrader:
+PAPER_MODE_LABELS = {APPROVED: "Validated strategies only (default)",
+                     EXPERIMENTAL: "Experimental: unvalidated strategies (separate account)"}
+
+
+def make_trader(mode: str) -> PaperTrader:
     markets, _ = cached_markets()
     ex = PaperExecutor(paper_settings.fee_rate, paper_settings.slippage_pct, markets=markets or None,
                        min_notional=paper_settings.risk.min_notional)
-    bundle = load_bundle(ML_MODEL_PATH) if paper_settings.use_ml or st.session_state.get("use_ml") else None
-    if st.session_state.get("use_ml"):
-        paper_settings.use_ml = True
-    return PaperTrader(paper_settings, PAPER_DIR, price_fn=live_price, executor=ex, ml_bundle=bundle)
+    settings = copy.deepcopy(paper_settings)
+    settings.mode = mode
+    want_ml = bool(paper_settings.use_ml or st.session_state.get("use_ml"))
+    ml = resolve_ml_bundle(mode, want_ml, lambda: load_bundle(ML_MODEL_PATH))   # same rule as run_paper.py
+    if want_ml and ml.status != "validated":
+        log.warning("ML gate (%s account): %s", mode, ml.reason)
+    settings.use_ml = ml.use_ml
+    return PaperTrader(settings, paper_state_dir(STATE_DIR, mode), price_fn=live_price, executor=ex,
+                       ml_bundle=ml.bundle)
+
+
+def ledger_exists(mode: str) -> bool:
+    return os.path.exists(os.path.join(paper_state_dir(STATE_DIR, mode), "paper_ledger.json"))
 
 
 def render_paper(trader: PaperTrader) -> None:
@@ -318,8 +356,18 @@ def render_paper(trader: PaperTrader) -> None:
     if issues:
         st.error("Ledger reconciliation failed; new entries are blocked: " + "; ".join(issues))
     m = trader.metrics()
+    led = trader.ledger
+    if m["unpriced_positions"]:
+        st.error("🛑 No fresh price for open position(s): " + ", ".join(
+            f"{p} ({led['unpriced'][p]['reason']}, since {led['unpriced'][p]['since'][:16]})"
+            for p in m["unpriced_positions"]) + ". New entries are blocked; equity below is a stale estimate and "
+            f"the drawdown check values these positions at their stop (equity {m['equity_conservative']:.2f}).")
+    if led.get("pre_gate_history"):
+        st.warning("This ledger contains trades made before the strategy approval gate existed; they were not "
+                   "approval-gated.")
     k = st.columns(7)
-    k[0].metric("Equity", f"{m['equity']:.2f}", f"{m['total_return_pct']:+.2f}%")
+    k[0].metric("Equity" if m["equity_reliable"] else "Equity (stale prices)", f"{m['equity']:.2f}",
+                f"{m['total_return_pct']:+.2f}%")
     k[1].metric("Cash", f"{m['cash']:.2f}")
     k[2].metric("Open positions", m["open_positions"])
     k[3].metric("Realised PnL", f"{m['realised_pnl']:.4f}")
@@ -328,7 +376,8 @@ def render_paper(trader: PaperTrader) -> None:
     k[6].metric("Max drawdown", f"{m['max_drawdown_pct']:.2f}%")
     if m["kill_switch"]:
         st.error("Kill switch is ACTIVE — no new entries. Clear it in 'Risk & status' when ready.")
-    led = trader.ledger
+    if m["ml_filter"] == "unvalidated":
+        st.warning("ML filter in use is NOT validated (not independently verified); experimental account only.")
     if led["equity_history"]:
         st.plotly_chart(dashboard.equity_chart(pd.DataFrame(led["equity_history"]), "Paper equity"),
                         use_container_width=True)
@@ -337,10 +386,17 @@ def render_paper(trader: PaperTrader) -> None:
         rows = []
         for pair, p in trader.positions.items():
             px = float(led["last_prices"].get(pair, p.entry_price))
-            rows.append({"pair": pair, "qty": p.qty, "entry": p.entry_price, "price": px, "stop": p.effective_stop,
-                         "take_profit": p.take_profit, "unrealised_pnl": p.unrealised_pnl(px, trader.executor.fee_rate),
+            age = m["price_age_s"].get(pair)
+            rows.append({"pair": pair, "selected": pair in pairs, "qty": p.qty, "entry": p.entry_price,
+                         "price": px, "price_source": led.get("price_info", {}).get(pair, {}).get("source", "none"),
+                         "price_age_s": None if age is None else round(age), "fresh": pair not in led["unpriced"],
+                         "stop": p.effective_stop, "take_profit": p.take_profit,
+                         "unrealised_pnl": p.unrealised_pnl(px, trader.executor.fee_rate),
                          "strategy": p.strategy, "opened": p.entry_time})
         st.dataframe(pd.DataFrame(rows), use_container_width=True)
+        if any(not r["selected"] for r in rows):
+            st.caption("Positions on pairs that are not selected are still managed (stops, take-profit, signal "
+                       "exits); no new entries are taken on those pairs.")
     else:
         st.caption("No open positions.")
     st.markdown("**Trade ledger**")
@@ -360,34 +416,62 @@ with tab_paper:
     st.subheader("Paper trading (simulated orders on live CoinEx data)")
     st.caption("Decides once per completed candle. Orders are simulated with fees and slippage; nothing is sent "
                "to the exchange. For unattended operation run `python run_paper.py` instead of keeping this tab open.")
-    c1, c2, c3 = st.columns([1, 1, 2])
-    run_once = c1.button("▶ Run one step now", type="primary", disabled=not pairs)
-    auto = c2.toggle("Auto-run", key="paper_auto", help="Runs a step every refresh interval while this tab is open.")
-    refresh_s = int(tcfg.get("paper_refresh_seconds", 60))
+    paper_mode = st.radio("Paper account", [APPROVED, EXPERIMENTAL], format_func=PAPER_MODE_LABELS.get,
+                          key="paper_mode", horizontal=True)
     trader = None
-    try:
-        trader = make_trader()
-    except LedgerCorrupt as exc:
-        st.error(f"Paper ledger cannot be read: {exc}")
-        st.caption("Nothing was overwritten. Inspect state/paper/ first if you need the history.")
-        if st.checkbox("I understand the corrupt ledger will be moved aside, not deleted") and \
-                st.button("Move corrupt ledger aside and start a new paper account"):
-            moved = quarantine_ledger(PAPER_DIR)
-            st.success(f"Moved: {moved}. Reload the page.")
-    except Exception as exc:
-        show_error("Could not open paper ledger", exc)
+    if paper_mode == APPROVED:
+        n_approved = cached_approval_count()
+        if n_approved == 0:
+            st.info("Validated-only account: no strategy has passed validation, so **no new entries will be "
+                    "taken**. Open positions are still managed. To test an unvalidated strategy, use the "
+                    "experimental account.")
+        else:
+            st.caption(f"{n_approved} validated approval(s): entries only from approved strategies in the "
+                       "regimes their evidence covers.")
+        ready = True
+    else:
+        st.warning("🧪 **EXPERIMENTAL PAPER ACCOUNT.** Entries come from strategies that have not passed "
+                   f"validation ('{strategy}': {strategy_label}). Results are kept in a separate ledger "
+                   "(state/paper_experimental), every record is labelled 'experimental', and they are **not "
+                   "evidence of an edge**.")
+        ready = st.checkbox("I understand experimental results are not evidence and must not be combined with "
+                            "validated results", key="paper_exp_ack")
+    if ready:
+        try:
+            trader = make_trader(paper_mode)
+        except LedgerCorrupt as exc:
+            st.error(f"Paper ledger cannot be read: {exc}")
+            st.caption(f"Nothing was overwritten. Inspect {paper_state_dir(STATE_DIR, paper_mode)} first if you "
+                       "need the history.")
+            if st.checkbox("I understand the corrupt ledger will be moved aside, not deleted") and \
+                    st.button("Move corrupt ledger aside and start a new paper account"):
+                moved = quarantine_ledger(paper_state_dir(STATE_DIR, paper_mode))
+                st.success(f"Moved: {moved}. Reload the page.")
+        except LedgerModeMismatch as exc:
+            st.error(f"Paper ledger refused: {exc}")
+        except Exception as exc:
+            show_error("Could not open paper ledger", exc)
+    held = list(trader.ledger["positions"]) if trader is not None else []
+    c1, c2, c3 = st.columns([1, 1, 2])
+    run_once = c1.button("▶ Run one step now", type="primary", disabled=trader is None or not (pairs or held))
+    auto = c2.toggle("Auto-run", key="paper_auto", disabled=trader is None,
+                     help="Runs a step every refresh interval while this tab is open.")
+    refresh_s = int(tcfg.get("paper_refresh_seconds", 60))
 
     def do_step():
         try:
             decisions = trader.step(pairs)
             acted = [d for d in decisions if d["action"] in ("BUY", "SELL", "BUY_FAILED", "SELL_FAILED", "ERROR",
-                                                             "DATA_ERROR", "HALT")]
+                                                             "DATA_ERROR", "HALT", "UNPRICED", "PRICED")]
             for d in acted:
                 msg = f"{d['pair']}: {d['action']} — {d['reason']}"
-                if "FAIL" in d["action"] or "ERROR" in d["action"]:
+                if "FAIL" in d["action"] or "ERROR" in d["action"] or d["action"] in ("HALT", "UNPRICED"):
                     st.error(msg)
                 else:
                     st.info(msg)
+            rejected = sum(d["action"] == "REJECTED" for d in decisions)
+            if rejected:
+                st.caption(f"{rejected} entry signal(s) rejected by the approval gate (see the decision log).")
         except LedgerBusy as exc:
             st.warning(str(exc))
         except Exception as exc:
@@ -415,23 +499,52 @@ with tab_paper:
 with tab_ml:
     st.subheader("ML entry filter")
     st.caption("Predicts whether an entry hits take-profit before stop-loss. Trained on a chronological split with "
-               "a purge gap. Flagged useful only if, on held-out data, the trades it accepts earn more per trade "
-               "after fees and slippage than taking every signal (win rate alone is not enough).")
-    bundle = load_bundle(ML_MODEL_PATH)
-    if bundle:
+               "a purge gap. Its report flags it useful if, on a held-out slice, it passes the ML screening "
+               "thresholds (AUC, accepted trades, and accepted trades earning more per trade after fees and slippage "
+               "than taking every signal). That is a preliminary screening result computed by the training run "
+               "itself: it is not independent validation and not evidence that any strategy is profitable.")
+    try:                                     # a damaged file must never crash the tab
+        bundle, ml_load_error = load_bundle(ML_MODEL_PATH), None
+    except Exception as exc:
+        bundle, ml_load_error = None, f"{type(exc).__name__}: {exc}"
+    ml_state = "invalid" if ml_load_error else ml_bundle_status(bundle)   # same check the paper trader applies
+    if ml_load_error:
+        st.error(f"Saved ML model could not be read and will not be used: {ml_load_error}")
+    elif ml_state == "invalid":
+        st.error(f"Saved ML model is unusable and will not be used: {ml_bundle_problem(bundle)}")
+    elif bundle:
         rep = bundle["report"]
-        (st.success if rep["useful"] else st.warning)(
-            f"Saved model: {'shows an out-of-sample edge' if rep['useful'] else 'NO demonstrated edge'} — "
-            f"validation AUC {rep['validation_auc']:.3f}; expectancy after costs "
-            f"{rep['validation_expectancy_r_accepted']:+.3f}R on accepted trades vs "
-            f"{rep['validation_expectancy_r_all']:+.3f}R taking every signal (trained {rep['trained_at'][:16]}).")
+        edge = ml_state == "validated"
+
+        def _fig(key: str, spec: str) -> str:
+            v = rep.get(key)
+            try:                             # a huge int overflows float formatting: show n/a, never crash the tab
+                ok = isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float("inf")
+                return format(v, spec) if ok else "n/a"
+            except (OverflowError, TypeError, ValueError):
+                return "n/a"
+
+        trained = rep.get("trained_at")
+        (st.success if edge else st.warning)(
+            f"Saved model: {'independently verified' if edge else 'NOT validated'} — "
+            f"validation AUC {_fig('validation_auc', '.3f')}; expectancy after costs "
+            f"{_fig('validation_expectancy_r_accepted', '+.3f')}R on accepted trades vs "
+            f"{_fig('validation_expectancy_r_all', '+.3f')}R taking every signal "
+            f"(trained {trained[:16] if isinstance(trained, str) and trained else 'n/a'}).")
+        if not edge:
+            st.warning(f"Evidence level: {ml_evidence_summary(bundle)}. It is treated as NOT validated.")
         with st.expander("Model report"):
-            st.json(rep)
+            try:
+                st.json(json.loads(json.dumps(rep, default=str)))
+            except Exception as exc:
+                st.warning(f"The model report cannot be displayed ({type(exc).__name__}).")
     else:
         st.info("No ML filter trained yet.")
+    ml_allowed = ml_state == "validated" or (ml_state == "unvalidated" and paper_mode == EXPERIMENTAL)
     use_ml = st.checkbox("Gate paper-trading entries with the ML filter", key="use_ml",
-                         disabled=bundle is None,
-                         help="Not recommended unless the report shows an out-of-sample edge.")
+                         disabled=not ml_allowed,
+                         help="Available only when the saved model is independently verified, or in the "
+                              "experimental paper account.")
     c1, c2 = st.columns(2)
     ml_pairs = c1.multiselect("Training pairs", pairs, default=pairs[:3], key="ml_pairs")
     if c2.button("Train ML filter", disabled=not ml_pairs):
@@ -531,33 +644,51 @@ with tab_status:
     c1.json({k: v for k, v in paper_settings.risk.as_dict().items() if k != "kill_switch_file"})
     c2.markdown("**Exit rules**")
     c2.json(paper_settings.exit_rules.__dict__)
+    risk_ctl = RiskManager(paper_settings.risk)
+    ks = risk_ctl.kill_switch_active()
+    st.markdown(f"**Kill switch:** {'🛑 ACTIVE' if ks else '✅ off'} (applies to both paper accounts)")
+    accounts = {}
+    for mode in (APPROVED, EXPERIMENTAL):
+        if mode == APPROVED or ledger_exists(mode):
+            try:
+                accounts[mode] = make_trader(mode)
+            except LedgerBusy as exc:
+                st.warning(f"{mode} account: {exc}")
+            except (LedgerCorrupt, LedgerModeMismatch) as exc:
+                st.error(f"{mode} account: paper ledger cannot be read: {exc} (see the Paper trading tab)")
+            except Exception as exc:
+                show_error(f"Status panel error ({mode} account)", exc)
     try:
-        trader_s = make_trader()
-        ks = trader_s.risk.kill_switch_active()
-        st.markdown(f"**Kill switch:** {'🛑 ACTIVE' if ks else '✅ off'}")
         b1, b2, b3 = st.columns(3)
         confirm_stop = b1.checkbox("Confirm emergency stop")
         if b1.button("🛑 Emergency stop (close all paper positions)", disabled=not confirm_stop):
-            closed = trader_s.emergency_stop("manual emergency stop from UI")
-            st.warning(f"Kill switch engaged; {len(closed)} paper position(s) closed.")
+            risk_ctl.engage_kill_switch("manual emergency stop from UI")
+            closed = []
+            for mode, tr in accounts.items():
+                closed += tr.emergency_stop("manual emergency stop from UI")
+            stale = [c["pair"] for c in closed if c.get("stale_price")]
+            st.warning(f"Kill switch engaged; {len(closed)} paper position(s) closed across "
+                       f"{len(accounts)} account(s)." + (f" Closed without a fresh price: {', '.join(stale)}."
+                                                          if stale else ""))
         if b2.button("Clear kill switch", disabled=not ks):
-            trader_s.risk.clear_kill_switch()
+            risk_ctl.clear_kill_switch()
             st.success("Kill switch cleared.")
         if b3.button("Reconcile paper ledger"):
-            issues = trader_s.reconcile()
-            if issues:
-                st.error("; ".join(issues))
-            else:
-                st.success("Ledger consistent.")
+            for mode, tr in accounts.items():
+                issues = tr.reconcile()
+                if issues:
+                    st.error(f"{mode} account: " + "; ".join(issues))
+                else:
+                    st.success(f"Ledger consistent ({mode} account).")
         with st.expander("Reset paper account"):
+            reset_mode = st.selectbox("Account", list(accounts) or [APPROVED], format_func=PAPER_MODE_LABELS.get)
             new_cap = st.number_input("New starting capital (USDT)", 10.0, 1e7, float(paper_settings.initial_capital))
-            if st.checkbox("I understand this erases the paper ledger") and st.button("Reset"):
-                trader_s.reset(new_cap)
-                st.success("Paper account reset.")
+            if st.checkbox("I understand this erases the paper ledger") and st.button("Reset") and \
+                    reset_mode in accounts:
+                accounts[reset_mode].reset(new_cap)
+                st.success(f"Paper account reset ({reset_mode}).")
     except LedgerBusy as exc:
         st.warning(str(exc))
-    except LedgerCorrupt as exc:
-        st.error(f"Paper ledger cannot be read: {exc} (see the Paper trading tab)")
     except Exception as exc:
         show_error("Status panel error", exc)
 

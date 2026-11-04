@@ -5,18 +5,29 @@ manager as the backtester. Orders go to ``PaperExecutor`` only; this module
 has no code path to a real exchange order.
 
 Each ``step()``:
-1. Fetches completed candles for each pair and computes signals.
-2. For an open position, replays every new completed bar that opened after
-   the entry through the stop / trailing / take-profit rules, then checks the
-   latest price, then the signal exit.
-3. For a flat pair, decides once per new completed bar whether to enter
-   (signal + confirmation, ML gate if enabled, rotation, risk limits).
+1. Manages every open position first, whether or not its pair is still in the
+   selected list: replays every new completed bar that opened after the entry
+   through the stop / trailing / take-profit rules, then checks the latest
+   price, then the signal exit. If candles are unavailable the stop and
+   take-profit are still checked against a live price.
+2. Flags any open position that has no fresh price this step (UNPRICED). While
+   one exists, no new entries are taken anywhere, and the drawdown check values
+   that position at no more than its stop.
+3. For a flat selected pair, decides once per new completed bar whether to
+   enter (signal + confirmation, approval gate, ML gate if enabled, rotation,
+   risk limits). A new entry needs a fresh price.
 4. Persists the ledger atomically and records every decision.
+
+Paper modes (``core.strategy_approval``): ``approved`` (default) takes entries
+only from strategies approved by validation; ``experimental`` takes entries
+from unapproved strategies in a separate, labelled ledger. A ledger never
+changes mode.
 """
 from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 from contextlib import contextmanager
@@ -24,6 +35,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
+import numpy as np
 import pandas as pd
 
 from core.coinex_client import INTERVAL_SECONDS
@@ -33,6 +45,8 @@ from core.indicators import validate_ohlcv
 from core.meta_learner import StrategyRotation
 from core.positions import ExitRules, Position, close_trade_record, check_exit, planned_risk
 from core.risk_manager import RiskLimits, RiskManager
+from core.strategy_approval import (APPROVED, EXPERIMENTAL, MODES, MLNotApproved, ml_bundle_problem,
+                                    ml_bundle_status)
 from core.strategy_utils import within_trading_hours
 from core.trade_execution import PaperExecutor, new_client_id
 
@@ -50,6 +64,10 @@ class LedgerBusy(RuntimeError):
 
 class LedgerCorrupt(RuntimeError):
     """Ledger (and its backup) unreadable. Never silently replaced with a fresh account."""
+
+
+class LedgerModeMismatch(RuntimeError):
+    """The ledger was created in a different paper mode. Approved and experimental results never mix."""
 
 
 STOP_REASONS = ("stop_loss", "trailing_stop", "emergency_stop")
@@ -167,10 +185,23 @@ class PaperSettings:
     signal_params: Dict[str, Any] = field(default_factory=dict)
     indicator_params: Dict[str, Any] = field(default_factory=dict)
     trading_window: Dict[str, Any] = field(default_factory=dict)  # {enabled, start_time, end_time, timezone}
+    mode: str = APPROVED   # "approved": validated strategies only; "experimental": separate labelled ledger
 
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def valid_price(x: Any) -> bool:
+    """A usable market price: a real, finite number above zero (rejects NaN, +inf, -inf, 0, negatives)."""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(v) and v > 0
+
+
+PRICE_COLUMNS = ("Open", "High", "Low", "Close")
 
 
 def _atomic_write_json(path: str, data: Any) -> None:
@@ -197,12 +228,15 @@ def quarantine_ledger(state_dir: str) -> List[str]:
     return moved
 
 
-def new_ledger(initial_capital: float) -> Dict[str, Any]:
+def new_ledger(initial_capital: float, mode: str = APPROVED) -> Dict[str, Any]:
     now = _now()
     return {
-        "version": LEDGER_VERSION, "created": now.isoformat(), "initial_capital": float(initial_capital),
+        "version": LEDGER_VERSION, "created": now.isoformat(), "mode": mode,
+        "initial_capital": float(initial_capital),
         "cash": float(initial_capital), "positions": {}, "pending_exits": {}, "trades": [], "decisions": [],
         "failed_orders": [], "equity_history": [], "last_bar": {}, "last_prices": {},
+        "price_info": {},   # pair -> {time, source} of the last fresh price
+        "unpriced": {},     # open positions without a fresh price at the last step: pair -> {since, reason}
         "day": now.date().isoformat(), "day_start_equity": float(initial_capital),
         "peak_equity": float(initial_capital), "client_ids": [], "rotation": {},
     }
@@ -218,8 +252,31 @@ class PaperTrader:
                  on_rejected: Optional[Callable[[Dict[str, Any]], None]] = None):
         """``quote_fn(pair)`` -> object with ``bid``/``ask`` (raise to signal stale/unavailable): buys fill at
         the ask, sells at the bid. ``entry_gate(pair, last_signal_row, candles)`` -> (allowed, reason).
-        ``on_rejected(record)`` is called for every entry signal that was not taken (shadow tracking)."""
+        ``on_rejected(record)`` is called for every entry signal that was not taken (shadow tracking).
+
+        In approved mode every entry must pass an approval gate: ``entry_gate`` if given (the forward engine
+        passes its own evidence gate), otherwise ``core.strategy_approval.ApprovalGate``. In experimental
+        mode only ``entry_gate`` (if any) applies.
+
+        ML filter: this constructor is the final check on the ML approval rule, whatever the caller. A malformed
+        bundle is refused; in approved mode a bundle that is not independently verified (``ml_bundle_status`` is
+        not "validated") raises ``MLNotApproved``. ``settings.use_ml`` is set to whether a usable model is actually in use, and
+        ``ml_status`` says which kind ("off", "validated", or "unvalidated" in experimental mode only).
+        Callers should obtain the bundle through ``core.strategy_approval.resolve_ml_bundle``."""
+        if settings.mode not in MODES:
+            raise ValueError(f"unknown paper mode {settings.mode!r}; choose from {MODES}")
+        ml_state = ml_bundle_status(ml_bundle)
+        if ml_state == "invalid":
+            raise ValueError(f"ml_bundle is not a usable ML filter: {ml_bundle_problem(ml_bundle)}")
+        if ml_state == "unvalidated" and settings.mode == APPROVED:
+            raise MLNotApproved("the ML filter is not independently verified; it cannot gate the approved "
+                                "paper account")
+        settings.use_ml = bool(settings.use_ml and ml_bundle is not None)
+        self.ml_status = ml_state if settings.use_ml else "off"
         self.settings = settings
+        if settings.mode == APPROVED and entry_gate is None:
+            from core.strategy_approval import ApprovalGate
+            entry_gate = ApprovalGate()
         self.quote_fn, self.entry_gate, self.on_rejected = quote_fn, entry_gate, on_rejected
         self.ledger_path = os.path.join(state_dir, "paper_ledger.json")
         if data_fn is None:
@@ -233,6 +290,10 @@ class PaperTrader:
         self.ml_bundle = ml_bundle
         self.now_fn = now_fn
         self.rotation = StrategyRotation()
+        self._step_time: Optional[str] = None
+        self._price_problem: Dict[str, str] = {}
+        self._fresh: set = set()
+        self._entry_block = ""
         self.ledger = self._load()
         self.executor.remember(self.ledger.get("client_ids", []))
         self.rotation.load(self.ledger.get("rotation"))
@@ -265,13 +326,27 @@ class PaperTrader:
                 continue
             if path == bak:
                 logger.error("Paper ledger unreadable (%s); recovered from backup", errors)
-            base = new_ledger(led.get("initial_capital", self.settings.initial_capital))
+            mode = led.get("mode")
+            if mode is not None and mode != self.settings.mode:
+                raise LedgerModeMismatch(
+                    f"paper ledger {self.ledger_path} belongs to the {mode!r} account, not {self.settings.mode!r}; "
+                    "approved and experimental results are kept in separate ledgers")
+            base = new_ledger(led.get("initial_capital", self.settings.initial_capital), self.settings.mode)
             base.update(led)
+            bad = [p for p, v in base.get("last_prices", {}).items() if not valid_price(v)]
+            for p in bad:   # e.g. a NaN ticker stored by an older version: never let it reach equity
+                base["last_prices"].pop(p)
+                base.get("price_info", {}).pop(p, None)
+            if bad:
+                logger.error("Paper ledger had invalid last prices for %s; discarded", bad)
+            if mode is None:   # written before paper modes existed; its history was not approval-gated
+                base["mode"] = self.settings.mode
+                base["pre_gate_history"] = bool(led.get("trades") or led.get("positions"))
             return base
         if errors:
             raise LedgerCorrupt("paper ledger and backup are unreadable: " + "; ".join(errors)
                                 + ". Inspect or move the file, or use quarantine_ledger() to start a new one.")
-        return new_ledger(self.settings.initial_capital)
+        return new_ledger(self.settings.initial_capital, self.settings.mode)
 
     def _archive_overflow(self, key: str, keep: int) -> None:
         """Move the oldest records beyond ``keep`` to an append-only archive (evidence is never deleted)."""
@@ -301,7 +376,7 @@ class PaperTrader:
 
     def reset(self, initial_capital: Optional[float] = None) -> None:
         with ledger_lock(self.ledger_path):
-            self.ledger = new_ledger(initial_capital or self.settings.initial_capital)
+            self.ledger = new_ledger(initial_capital or self.settings.initial_capital, self.settings.mode)
             self.rotation = StrategyRotation()
             self.save()
 
@@ -313,19 +388,60 @@ class PaperTrader:
     def _store_position(self, pos: Position) -> None:
         self.ledger["positions"][pos.pair] = pos.to_dict()
 
-    def equity(self, prices: Optional[Dict[str, float]] = None) -> float:
+    def equity(self, prices: Optional[Dict[str, float]] = None, conservative: bool = False) -> float:
+        """Cash plus open positions at their last known price (entry price if none is known yet).
+
+        ``conservative``: an open position without a fresh price (``ledger["unpriced"]``) is valued at no
+        more than its stop. Used for the drawdown halt, so a frozen price can never hide a loss."""
         prices = prices or self.ledger["last_prices"]
+        unpriced = self.ledger.get("unpriced", {}) if conservative else {}
         total = self.ledger["cash"]
         for pair, pos in self.positions.items():
-            total += pos.qty * float(prices.get(pair, pos.entry_price))
+            px = self._mark_price(pair, pos, prices)
+            if pair in unpriced:
+                px = min(px, pos.effective_stop)
+            total += pos.qty * px
         return total
+
+    @staticmethod
+    def _mark_price(pair: str, pos: Position, prices: Dict[str, float]) -> float:
+        """Last known valid price for an open position; the entry price if there is none (never NaN/inf)."""
+        px = prices.get(pair)
+        return float(px) if valid_price(px) else float(pos.entry_price)
+
+    def price_age_seconds(self, pair: str) -> Optional[float]:
+        """Seconds since the last fresh price was observed in the market (None if there never was one).
+
+        For a live ticker or quote that is the time it was fetched; for a candle close it is the candle's
+        close time, so an old candle can never look new."""
+        t = self.ledger.get("price_info", {}).get(pair, {}).get("time")
+        if not t:
+            return None
+        return max(0.0, (self.now_fn() - pd.Timestamp(t).to_pydatetime()).total_seconds())
+
+    def _mark(self, pair: str, price: float, source: str, observed_at: Optional[str] = None) -> None:
+        """Record a fresh price (live quote, ticker, or a candle close that is not stale).
+
+        ``observed_at``: when the price was true in the market. Live prices default to this step's time;
+        candle closes pass the candle's close time. ``recorded`` is always this step's processing time."""
+        if not valid_price(price):
+            raise ValueError(f"refusing to record invalid price {price!r} for {pair}")
+        self.ledger["last_prices"][pair] = float(price)
+        self.ledger.setdefault("price_info", {})[pair] = {"time": observed_at or self._step_time,
+                                                          "source": source, "recorded": self._step_time}
+        self._fresh.add(pair)
+
+    def _candle_close_time(self, last_open_ms: int) -> str:
+        step_ms = INTERVAL_SECONDS.get(self.settings.interval, 300) * 1000
+        return pd.Timestamp(last_open_ms + step_ms, unit="ms", tz="UTC").isoformat()
 
     def open_exposure(self) -> float:
         prices = self.ledger["last_prices"]
         return sum(p.qty * float(prices.get(k, p.entry_price)) for k, p in self.positions.items())
 
     def _decide(self, pair: str, action: str, reason: str, **extra) -> Dict[str, Any]:
-        rec = {"time": self.now_fn().isoformat(), "pair": pair, "action": action, "reason": reason, **extra}
+        rec = {"time": self.now_fn().isoformat(), "pair": pair, "action": action, "reason": reason,
+               "mode": self.settings.mode, **extra}
         self.ledger["decisions"].append(rec)
         logger.info("paper %s %s: %s", pair, action, reason)
         return rec
@@ -338,6 +454,9 @@ class PaperTrader:
 
     # ------------------------------------------------------------ orders
     def _sell(self, pos: Position, ref_price: float, reason: str) -> Dict[str, Any]:
+        if not valid_price(ref_price):   # never execute at NaN/inf/<=0; keep the exit pending instead
+            self.ledger["pending_exits"][pos.pair] = reason
+            return self._decide(pos.pair, "SELL_FAILED", f"{reason}: invalid execution price {ref_price!r}")
         cid = new_client_id()
         self.ledger["client_ids"].append(cid)
         base_reason = reason.split(":", 1)[-1]
@@ -355,6 +474,7 @@ class PaperTrader:
                                                  "entry_fee": pos.entry_fee * res.qty / pos.qty})
         rec = close_trade_record(pos_for_record, res.price, fee_rate, self.now_fn().isoformat(), reason)
         rec["client_id"] = res.client_id
+        rec["mode"] = self.settings.mode
         self.ledger["cash"] += res.qty * res.price - res.fee
         self.ledger["trades"].append(rec)
         self.ledger["pending_exits"].pop(pos.pair, None)
@@ -371,6 +491,8 @@ class PaperTrader:
     def _buy(self, pair: str, row: pd.Series, ref_price: float, bar_volume: Optional[float] = None) -> Dict[str, Any]:
         rules = self.settings.exit_rules
         atr = float(row["ATR"])
+        if not valid_price(ref_price) or not (math.isfinite(atr) and atr > 0):
+            return self._decide(pair, "SKIP", f"invalid execution inputs (price {ref_price!r}, ATR {atr!r})")
         fee = self.executor.fee_for(pair)
         stop = ref_price - rules.stop_atr_mult * atr
         info = self.executor.markets.get(pair)
@@ -422,68 +544,176 @@ class PaperTrader:
 
     def _step(self, pairs: List[str]) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
+        self._step_time = self.now_fn().isoformat()
+        self._price_problem = {}
+        self._fresh = set()   # pairs that got a fresh price during this step
         self._roll_day()
         issues = self.reconcile()
         self._entry_block = f"ledger reconciliation failed: {'; '.join(issues)}" if issues else ""
         if issues:
             logger.error(self._entry_block)
-        for pair in pairs:
-            _touch(self.ledger_path + ".lock")  # heartbeat: a long step must not look like a crashed holder
-            try:
-                out.extend(self._process_pair(pair))
-            except Exception as exc:  # one bad pair must not stop the others
-                logger.exception("paper step failed for %s", pair)
-                out.append(self._decide(pair, "ERROR", f"{type(exc).__name__}: {exc}"))
+        selected = list(pairs)
+        held = list(self.ledger["positions"])
+        # Open positions first, selected or not: exits never depend on the pair selection, and no entry is
+        # decided until every open position has been checked for a fresh price.
+        for pair in held:
+            out.extend(self._safe_process(pair, selected=pair in selected))
+        out.extend(self._update_unpriced())
+        for pair in selected:
+            if pair not in held:
+                out.extend(self._safe_process(pair, selected=True))
         eq = self.equity()
-        self.ledger["peak_equity"] = max(self.ledger["peak_equity"], eq)
+        reliable = not self.ledger["unpriced"]
+        risk_eq = self.equity(conservative=True)
+        if reliable:   # a stale mark must never raise the high-water mark
+            self.ledger["peak_equity"] = max(self.ledger["peak_equity"], eq)
         self.ledger["equity_history"].append({"time": self.now_fn().isoformat(), "equity": eq,
-                                              "cash": self.ledger["cash"]})
-        if self.risk.drawdown_hit(eq, self.ledger["peak_equity"]) and not self.risk.kill_switch_active():
-            self.risk.engage_kill_switch(f"max drawdown hit: equity {eq:.2f}")
-            out.append(self._decide("*", "HALT", "max drawdown reached; kill switch engaged"))
+                                              "cash": self.ledger["cash"], "reliable": reliable})
+        if self.risk.drawdown_hit(risk_eq, self.ledger["peak_equity"]) and not self.risk.kill_switch_active():
+            note = "" if reliable else " (unpriced positions valued at their stop)"
+            self.risk.engage_kill_switch(f"max drawdown hit: equity {risk_eq:.2f}{note}")
+            out.append(self._decide("*", "HALT", f"max drawdown reached{note}; kill switch engaged"))
         self.save()
         return out
 
-    def _process_pair(self, pair: str) -> List[Dict[str, Any]]:
+    def _safe_process(self, pair: str, selected: bool) -> List[Dict[str, Any]]:
+        _touch(self.ledger_path + ".lock")  # heartbeat: a long step must not look like a crashed holder
+        try:
+            return self._process_pair(pair, selected=selected)
+        except Exception as exc:  # one bad pair must not stop the others
+            logger.exception("paper step failed for %s", pair)
+            if pair in self.ledger["positions"]:
+                # Fail closed: a price marked before the failure must not make this step's monitoring of the
+                # position look complete. _update_unpriced flags it and new entries stay blocked.
+                self._fresh.discard(pair)
+                self._price_problem[pair] = f"position management failed ({type(exc).__name__}: {exc})"
+            return [self._decide(pair, "ERROR", f"{type(exc).__name__}: {exc}")]
+
+    def _update_unpriced(self) -> List[Dict[str, Any]]:
+        """Flag open positions that got no fresh price this step; block entries while any exist."""
+        out: List[Dict[str, Any]] = []
+        unpriced = self.ledger.setdefault("unpriced", {})
+        open_now = set(self.ledger["positions"])
+        for pair in [p for p in unpriced if p not in open_now]:
+            unpriced.pop(pair)   # closed this step
+        for pair in sorted(open_now):
+            info = self.ledger.get("price_info", {}).get(pair, {})
+            if pair in self._fresh:
+                if unpriced.pop(pair, None) is not None:
+                    out.append(self._decide(pair, "PRICED", f"fresh price restored ({info.get('source')}); "
+                                                            "position marked to market again"))
+                continue
+            reason = self._price_problem.get(pair, "no fresh price this step")
+            age = self.price_age_seconds(pair)
+            if pair not in unpriced:
+                logger.critical("paper %s: open position has no fresh price (%s); new entries blocked",
+                                pair, reason)
+                out.append(self._decide(pair, "UNPRICED", f"{reason}; equity unreliable, new entries blocked",
+                                        last_price=self.ledger["last_prices"].get(pair), price_age_s=age))
+            else:
+                logger.warning("paper %s: still no fresh price (%s)", pair, reason)
+            unpriced[pair] = {"since": unpriced.get(pair, {}).get("since", self._step_time), "reason": reason}
+        if unpriced:
+            block = "open position(s) without a fresh price: " + ", ".join(sorted(unpriced))
+            self._entry_block = f"{self._entry_block}; {block}" if self._entry_block else block
+        return out
+
+    def _live_quote(self, pair: str):
+        """(ref, bid, ask, source, problem) from the live feed. ``source`` is None if there is no fresh price;
+        ``problem`` is empty when no live feed is configured at all."""
+        if self.quote_fn is not None:
+            try:
+                q = self.quote_fn(pair)
+                bid, ask = float(q.bid), float(q.ask)
+                if not (valid_price(bid) and valid_price(ask) and bid < ask):   # finite, > 0, bid < ask
+                    raise ValueError(f"invalid quote {bid}/{ask}")
+                mid = (bid + ask) / 2
+                if not valid_price(mid):
+                    raise ValueError(f"invalid quote midpoint {mid}")
+                return mid, bid, ask, "quote", ""
+            except Exception as exc:
+                return None, None, None, None, f"no fresh quote ({type(exc).__name__}: {exc})"
+        if self.price_fn is not None:
+            try:
+                px = float(self.price_fn(pair))
+                if not valid_price(px):   # rejects NaN, +inf, -inf, 0 and negatives
+                    raise ValueError(f"invalid price {px}")
+                return px, None, None, "ticker", ""
+            except Exception as exc:
+                logger.warning("ticker failed for %s: %s", pair, exc)
+                return None, None, None, None, f"no fresh ticker ({type(exc).__name__}: {exc})"
+        return None, None, None, None, ""
+
+    def _latest_price_exit(self, pos: Position, ref_sell: float) -> Optional[Dict[str, Any]]:
+        if ref_sell <= pos.effective_stop:
+            return self._sell(pos, ref_sell, "trailing_stop" if pos.trailing_stop > pos.stop_loss else "stop_loss")
+        if ref_sell >= pos.take_profit:
+            return self._sell(pos, ref_sell, "take_profit")
+        return None
+
+    def _manage_without_candles(self, pos: Position, data_err: str) -> List[Dict[str, Any]]:
+        """Candles failed for a pair with an open position: check stop / take-profit against a live price."""
+        ref, bid, ask, source, problem = self._live_quote(pos.pair)
+        if source is None:
+            self._price_problem[pos.pair] = f"{data_err}; {problem or 'no live price feed'}"
+            return [self._decide(pos.pair, "DATA_ERROR", f"{data_err}; position kept, stop cannot be checked")]
+        self._mark(pos.pair, ref, source)
+        ref_sell = bid if bid else ref
+        if pos.pair in self.ledger["pending_exits"]:
+            return [self._sell(pos, ref_sell, "retry:" + self.ledger["pending_exits"][pos.pair])]
+        done = self._latest_price_exit(pos, ref_sell)
+        if done is not None:
+            return [done]
+        return [self._decide(pos.pair, "HOLD", f"{data_err}; stop and take-profit checked against the live "
+                                               "price, signal exit not evaluated", price=ref)]
+
+    def _process_pair(self, pair: str, selected: bool = True) -> List[Dict[str, Any]]:
         s = self.settings
-        df = self.data_fn(pair, s.interval, s.lookback)
+        pos = self.positions.get(pair)
+        try:
+            df = self.data_fn(pair, s.interval, s.lookback)
+        except Exception as exc:
+            if pos is None:
+                raise
+            return self._manage_without_candles(pos, f"candles unavailable ({type(exc).__name__}: {exc})")
         if not validate_ohlcv(df) or len(df) < 60:
-            return [self._decide(pair, "DATA_ERROR", f"insufficient data ({0 if df is None else len(df)} bars)")]
+            err = f"insufficient data ({0 if df is None else len(df)} bars)"
+            if pos is not None:
+                return self._manage_without_candles(pos, err)
+            return [self._decide(pair, "DATA_ERROR", err)]
+        bad = int((~np.isfinite(df[list(PRICE_COLUMNS)].to_numpy(dtype=float))).any(axis=1).sum())
+        if bad:   # NaN / inf candle prices would poison indicators, bar replay and the candle-close fallback
+            err = f"{bad} candle(s) with non-finite prices"
+            if pos is not None:
+                return self._manage_without_candles(pos, err)
+            return [self._decide(pair, "DATA_ERROR", err)]
         sig = generate_signals(df, strategy=s.strategy, threshold=s.threshold, params=s.signal_params,
                                indicator_params=s.indicator_params)
         last = sig.iloc[-1]
         last_ms = int(df["created_at"].iloc[-1]) if "created_at" in df.columns else len(df)
         prev_ms = self.ledger["last_bar"].get(pair)
         new_bar = prev_ms is None or last_ms > prev_ms
-        ref = None
-        quote_problem = ""
-        bid = ask = None
-        if self.quote_fn is not None:
-            try:
-                q = self.quote_fn(pair)
-                bid, ask = float(q.bid), float(q.ask)
-                if not (0 < bid < ask):
-                    raise ValueError(f"invalid quote {bid}/{ask}")
-                ref = (bid + ask) / 2
-            except Exception as exc:
-                quote_problem = f"no fresh quote ({type(exc).__name__}: {exc})"
-                bid = ask = None
-        elif self.price_fn is not None:
-            try:
-                ref = float(self.price_fn(pair))
-            except Exception as exc:
-                logger.warning("ticker failed for %s: %s; using last close", pair, exc)
-        if not ref or ref <= 0:
+        ref, bid, ask, source, quote_problem = self._live_quote(pair)
+        observed_at = None
+        if source is None:
+            # No live price: the latest completed close stands in only if that candle is not stale. Its
+            # observation time is the candle's close, not the time we processed it.
             ref = float(df["Close"].iloc[-1])
+            if "created_at" in df.columns and not self._is_stale(last_ms, s.interval):
+                source, observed_at = "candle", self._candle_close_time(last_ms)
+            else:
+                self._price_problem[pair] = "; ".join(x for x in (quote_problem, "latest candle is stale") if x)
+        fresh = source is not None
+        if fresh:
+            self._mark(pair, ref, source, observed_at)
         ref_sell = bid if bid else ref   # selling hits the bid
         ref_buy = ask if ask else ref    # buying lifts the ask
-        self.ledger["last_prices"][pair] = ref
         decisions: List[Dict[str, Any]] = []
 
-        pos = self.positions.get(pair)
         if pos is not None:
             if pair in self.ledger["pending_exits"]:
-                decisions.append(self._sell(pos, ref_sell, "retry:" + self.ledger["pending_exits"][pair]))
+                if fresh:   # never retry an exit at a price we cannot trust
+                    decisions.append(self._sell(pos, ref_sell, "retry:" + self.ledger["pending_exits"][pair]))
                 self.ledger["last_bar"][pair] = last_ms
                 return decisions
             entry_ms = int(pd.Timestamp(pos.entry_time).value // 10**6)
@@ -497,23 +727,27 @@ class PaperTrader:
                 reason, raw = check_exit(pos, bar_open, bar["High"], bar["Low"], s.exit_rules)
                 if reason:
                     self._store_position(pos)
-                    # We are executing now: never assume a better price than the current market.
-                    px = ref_sell if raw is None else min(raw, ref_sell)
-                    decisions.append(self._sell(pos, px, reason))
                     self.ledger["last_bar"][pair] = last_ms
+                    if raw is None and not fresh:   # exit at market, but there is no trustworthy market price
+                        self.ledger["pending_exits"][pair] = reason
+                        return decisions
+                    # We are executing now: never assume a better price than the current market.
+                    px = raw if not fresh else (ref_sell if raw is None else min(raw, ref_sell))
+                    decisions.append(self._sell(pos, px, reason))
                     return decisions
             self._store_position(pos)
-            if ref_sell <= pos.effective_stop:
-                decisions.append(self._sell(pos, ref_sell, "trailing_stop" if pos.trailing_stop > pos.stop_loss
-                                            else "stop_loss"))
-            elif ref_sell >= pos.take_profit:
-                decisions.append(self._sell(pos, ref_sell, "take_profit"))
+            self.ledger["last_bar"][pair] = last_ms
+            if not fresh:   # flagged UNPRICED by _update_unpriced; no exit at a stale price
+                return decisions
+            done = self._latest_price_exit(pos, ref_sell)
+            if done is not None:
+                decisions.append(done)
             elif new_bar and bool(last["exit"]):
                 decisions.append(self._sell(pos, ref_sell, "signal_exit"))
             elif new_bar:
-                decisions.append(self._decide(pair, "HOLD", "position open", signal=float(last["signal"]),
+                why = "position open" if selected else "position open (pair not selected: managing exits only)"
+                decisions.append(self._decide(pair, "HOLD", why, signal=float(last["signal"]),
                                               price=ref, regime=str(last["regime"])))
-            self.ledger["last_bar"][pair] = last_ms
             return decisions
 
         if not new_bar:
@@ -557,6 +791,9 @@ class PaperTrader:
             from core.ml_filter import predict_proba
             proba = float(predict_proba(self.ml_bundle, sig).iloc[-1])
             meta["ml_proba"] = proba
+            meta["ml_validated"] = self.ml_status == "validated"
+            if proba == proba and not 0.0 <= proba <= 1.0:      # NaN (undefined features) is filtered below
+                return reject("ERROR", f"ML filter returned {proba!r}, which is not a probability; entry refused")
             if not proba >= s.ml_threshold:
                 return reject("FILTERED", f"ml proba {proba:.2f} < {s.ml_threshold}")
         ok, why = self.risk.can_open(pair, list(self.ledger["positions"]), self.equity(),
@@ -583,17 +820,41 @@ class PaperTrader:
 
     # ---------------------------------------------------- safety tooling
     def emergency_stop(self, reason: str = "manual emergency stop") -> List[Dict[str, Any]]:
-        """Close every paper position at the last known price and engage the kill switch."""
+        """Engage the kill switch and close every paper position, at a fresh price where one can be had.
+
+        Each close records where its price came from (``price_source``) and how old it was
+        (``price_age_s``). Without a fresh price the last known one is used and the close is marked
+        ``stale_price``; an emergency exit is never postponed for want of a price."""
         self.risk.engage_kill_switch(reason)
         with ledger_lock(self.ledger_path):
             self.reload()
             return self._close_all(reason)
 
     def _close_all(self, reason: str) -> List[Dict[str, Any]]:
+        self._step_time = self.now_fn().isoformat()
+        self._fresh = set()
         out = []
         for pair, pos in self.positions.items():
-            out.append(self._sell(pos, float(self.ledger["last_prices"].get(pair, pos.entry_price)),
-                                  "emergency_stop"))
+            ref, bid, _, source, problem = self._live_quote(pair)
+            if source is not None:
+                self._mark(pair, ref, source)
+                px, age, stale = (bid if bid else ref), 0.0, False
+            else:
+                px = self._mark_price(pair, pos, self.ledger["last_prices"])
+                age = self.price_age_seconds(pair)
+                source = "last_known" if valid_price(self.ledger["last_prices"].get(pair)) else "entry_price"
+                stale = True
+                logger.critical("emergency stop %s: no fresh price (%s); closing at %s price %s",
+                                pair, problem or "no live feed", source, px)
+            rec = self._sell(pos, px, "emergency_stop")
+            extra = {"price_source": source, "price_age_s": age, "stale_price": stale}
+            rec.update(extra)
+            if rec["action"] == "SELL" and self.ledger["trades"]:
+                self.ledger["trades"][-1].update(extra)
+            out.append(rec)
+        unpriced = self.ledger.setdefault("unpriced", {})
+        for pair in [p for p in unpriced if p not in self.ledger["positions"]]:
+            unpriced.pop(pair)   # closed
         self.save()
         return out
 
@@ -627,10 +888,15 @@ class PaperTrader:
         out = {"equity": eq, "cash": self.ledger["cash"], "initial_capital": init,
                "total_return_pct": (eq / init - 1) * 100 if init else 0.0,
                "open_positions": len(self.ledger["positions"]), "trades": len(trades),
-               "unrealised_pnl": sum(p.unrealised_pnl(float(self.ledger["last_prices"].get(k, p.entry_price)),
+               "unrealised_pnl": sum(p.unrealised_pnl(self._mark_price(k, p, self.ledger["last_prices"]),
                                                       self.executor.fee_rate)
                                      for k, p in self.positions.items()),
-               "kill_switch": self.risk.kill_switch_active()}
+               "kill_switch": self.risk.kill_switch_active(), "mode": self.settings.mode,
+               "ml_filter": self.ml_status,
+               "unpriced_positions": sorted(self.ledger.get("unpriced", {})),
+               "equity_reliable": not self.ledger.get("unpriced"),
+               "equity_conservative": self.equity(conservative=True),
+               "price_age_s": {k: self.price_age_seconds(k) for k in self.ledger["positions"]}}
         if len(trades):
             out.update({"realised_pnl": float(trades["pnl"].sum()),
                         "win_rate_pct": float((trades["pnl"] > 0).mean() * 100),

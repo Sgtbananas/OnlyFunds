@@ -30,7 +30,8 @@ class MultiMarket:
 
 
 def trader(tmp_path, m, limits, executor=None, threshold=0.2):
-    s = PaperSettings(interval="5m", lookback=400, risk=limits, threshold=threshold)
+    # Mechanics tests: experimental mode (no approval gate). The gate is tested in test_paper_safety.py.
+    s = PaperSettings(interval="5m", lookback=400, risk=limits, threshold=threshold, mode="experimental")
     return PaperTrader(s, str(tmp_path), data_fn=m.klines, price_fn=m.price, executor=executor, now_fn=m.now)
 
 
