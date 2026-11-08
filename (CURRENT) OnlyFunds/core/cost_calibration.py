@@ -336,16 +336,18 @@ class CalibrationState:
                 "input_sha256": input_sha, "problems": problems}
 
 
-def _intake(intake_state: str, full: bool) -> Tuple[MI.IntakeState, Dict[str, Any], bool]:
+def _intake(intake_state: str, full: bool) -> Tuple[MI.IntakeState, "MI.SeriesReader", Dict[str, Any], bool]:
+    """The intake, one verified reader for this command's series reads, its ledger, and the full-check result."""
     st = MI.IntakeState(intake_state)
-    led = st.ledger()
+    reader = st.reader()
+    led = reader.ledger
     ok_full = True
     if full:
         try:
             st.ledger(full=True)
         except Refusal:
             ok_full = False
-    return st, led, ok_full
+    return st, reader, led, ok_full
 
 
 # ===================================================================================== commands
@@ -356,7 +358,7 @@ def preregister(plan_folder: str, intake_state: str, state_dir: Optional[str] = 
     folder = os.path.abspath(plan_folder)
     with held_lock(state.lock_path, state.lock_timeout):
         led = state.ledger()
-        istate, iled, ok_full = _intake(intake_state, full=True)
+        istate, _, iled, ok_full = _intake(intake_state, full=True)
         base = {"command": "preregister", "method": METHOD, "now": iso(now)}
         P: List[Dict[str, str]] = []
         raw, plan, psha = b"", None, None
@@ -450,7 +452,7 @@ def run(plan_sha: str, intake_state: str, state_dir: Optional[str] = None,
                           "preregister a new plan for changed code")
         pdir = os.path.join(state.plan_dir(plan_sha), "plan")
         plan = json.loads(MI._read_regular(os.path.join(pdir, PLAN_NAME), MI.MAX_CALIBRATION_BYTES).decode("utf-8"))
-        istate, iled, ok_full = _intake(intake_state, full=plan["mode"] == REAL)
+        _, reader, iled, ok_full = _intake(intake_state, full=plan["mode"] == REAL)
         P, _ = check_plan(plan, pdir, iled, ok_full, now)
         P = [x for x in P if x["code"] != "UNLISTED_FILE"]
         if MI.policy_sha256() != reg["intake_policy_sha256"]:
@@ -464,8 +466,10 @@ def run(plan_sha: str, intake_state: str, state_dir: Optional[str] = None,
         t0, total, pairs = time.monotonic(), 0, {}
         end_ms = int(datetime.fromisoformat(plan["sample"]["window_end"] + "T00:00:00+00:00").timestamp()) * 1000
         for sym in syms:
-            rows = [r for r in RD.csv_to_rows(istate.read_series(MI.EXPLORATION, sym)["csv"])
-                    if r["created_at"] <= end_ms]
+            series = reader.read_series(MI.EXPLORATION, sym)        # re-hashed as it is read
+            if series["fingerprint"] != plan["sample"]["symbols"][sym]:
+                raise Refusal("INPUT_MISMATCH", f"{sym}: the intake series changed after the plan was checked")
+            rows = [r for r in RD.csv_to_rows(series["csv"]) if r["created_at"] <= end_ms]
             need = pr["lookback_bars"] + 1
             if len(rows) < need or rows[-1]["created_at"] != end_ms:
                 P.append(_p("INSUFFICIENT_HISTORY", f"{sym}: needs {need} bars ending {plan['sample']['window_end']}"
@@ -483,6 +487,7 @@ def run(plan_sha: str, intake_state: str, state_dir: Optional[str] = None,
                 P.append(_p("DEGENERATE_SERIES", f"{sym}: zero volatility or zero volume in the lookback", sym))
                 continue
             pairs[sym] = res
+        reader.confirm()                       # the intake ledger is unchanged and still verifies
         if P:
             return {**base, **state.reject("run", plan_sha, _sorted(P), now)}
         table = ["symbol,bars_used,first_open_ms,last_open_ms,sigma_daily,adv_quote,half_spread_raw,"

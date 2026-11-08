@@ -42,7 +42,10 @@ INTAKE_MANIFEST.json
 - ``rejections/<sha256>.json``: one record per distinct rejection; an identical retry writes nothing new.
 
 **Exit codes:** 0 accepted, already accepted, preflight passed, pinned or status OK; 2 rejected; 15 refused (state
-integrity, changed policy, unsafe state folder, lock busy or a usage error).
+integrity, changed policy, a state change during the command, unsafe state folder, lock busy or a usage error).
+
+**Reads:** a command that reads many series uses one ``SeriesReader``: the ledger is verified once per command, each
+series is re-hashed against it as it is read, and the ledger is verified again before anything is written from it.
 
 Reused: RL1's bar checks and CSV format (``core.research_engine.datasets``) and RL0's write-once files, lock and
 hash chain (``core.research_engine.jobs``). Neither is changed. Nothing outside the tests imports this module.
@@ -555,28 +558,117 @@ class IntakeState:
             raise Refusal("STATE_INTEGRITY", f"pinned calibration {sha[:12]}… failed its check ({ex})")
         return {"sha256": sha, "pinned_at": e["time"], "record": rec}
 
+    def _marks(self) -> Tuple[Optional[str], Optional[str]]:
+        """SHA-256 of the journal and the pinned policy (None if absent). Every change to the ledger appends to the
+        journal, so equal marks mean the ledger has not changed."""
+        out = []
+        for path in (self.journal_path, self.policy_path):
+            try:
+                with open(path, "rb") as f:
+                    out.append(sha256_bytes(f.read()))
+            except OSError:
+                out.append(None)
+        return out[0], out[1]
+
     # ----- reading accepted data (one role at a time; HOLDOUT stays sealed)
+    def reader(self) -> "SeriesReader":
+        """A reader for the series reads of one command: the ledger is verified once, here."""
+        return SeriesReader(self)
+
     def read_series(self, role: str, symbol: str) -> Dict[str, Any]:
-        """The verified RL1-format CSV of one symbol in one role. Roles are never mixed. HOLDOUT is not served:
+        """The verified RL1-format CSV of one symbol in one role, as a one-off read (verifies the whole ledger first).
+        Commands that read many series use one ``reader()`` instead. Roles are never mixed. HOLDOUT is not served:
         only its fingerprint is reported until a separately approved paper-test wiring batch."""
-        if role == HOLDOUT:
-            raise Refusal("HOLDOUT_SEALED", "holdout bars are not served by the intake; only fingerprints are reported")
-        if role not in (EXPLORATION, WARMUP):
-            raise Refusal("ROLE_REFUSED", f"role {role!r} is not served")
-        led = self.ledger()
-        s = led["series"].get((role, symbol))
+        _check_served_role(role)
+        return self.reader().read_series(role, symbol)
+
+
+def _check_served_role(role: str) -> None:
+    if role == HOLDOUT:
+        raise Refusal("HOLDOUT_SEALED", "holdout bars are not served by the intake; only fingerprints are reported")
+    if role not in (EXPLORATION, WARMUP):
+        raise Refusal("ROLE_REFUSED", f"role {role!r} is not served")
+
+
+class SeriesReader:
+    """Series reads for one command, against one verified ledger snapshot.
+
+    - The ledger is verified once when the reader is made (the same check as ``ledger()``), with the journal and
+      policy hashed before and after, so a change during that check is refused.
+    - Each read refuses if the journal or policy changed since then (an import or pin during the command), re-hashes
+      every segment it consumes against the verified ledger, checks the series' raw files are still present, and
+      re-derives the series fingerprint and bar count from what it actually read.
+    - ``confirm()`` re-verifies the whole ledger at the end of the command, before anything is written from the
+      reads, and closes the reader. The reader is never cached or shared: it lives only inside one command.
+
+    Full verification (``ledger(full=True)``, ``verify``) is unchanged."""
+
+    def __init__(self, state: IntakeState):
+        self.state = state
+        marks = state._marks()
+        self.ledger = state.ledger()
+        if state._marks() != marks:
+            raise Refusal("STATE_CHANGED", "the intake ledger changed while it was being verified; rerun the command")
+        self._marks, self._closed, self.reads = marks, False, 0
+        self._files: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for bsha, res in self.ledger["batches"].items():
+            for fr in res["files"]:
+                self._files.setdefault((bsha, fr["symbol"]), []).append(fr)
+
+    def _check_unchanged(self) -> None:
+        if self._closed:
+            raise Refusal("SNAPSHOT_CLOSED", "this reader was confirmed and closed; a new command needs a new reader")
+        if self.state._marks() != self._marks:
+            raise Refusal("STATE_CHANGED", "the intake journal or policy changed during this command (an import or "
+                          "pin ran meanwhile); nothing read in this command is used; rerun it")
+
+    def read_series(self, role: str, symbol: str) -> Dict[str, Any]:
+        _check_served_role(role)
+        self._check_unchanged()
+        s = self.ledger["series"].get((role, symbol))
         if s is None:
             raise Refusal("NOT_FOUND", f"no {role} bars for {symbol}")
-        rows = []
-        for res in led["batches"].values():
-            if res["role"] == role and symbol in res["segments"]:
-                with open(os.path.join(self.batch_dir(res["batch_sha256"]), symbol + ".csv"), "rb") as f:
-                    rows += RD.csv_to_rows(f.read())
+        rows: List[Dict[str, Any]] = []
+        used: List[str] = []
+        for bsha, res in self.ledger["batches"].items():
+            if res["role"] != role or symbol not in res["segments"]:
+                continue
+            seg = res["segments"][symbol]
+            try:
+                data = _read_regular(os.path.join(self.state.batch_dir(bsha), symbol + ".csv"), MAX_MANIFEST_BYTES)
+            except (OSError, ValueError) as ex:
+                raise Refusal("STATE_INTEGRITY", f"segment {symbol} of batch {bsha[:12]}… is missing or unreadable "
+                              f"({ex})")
+            if sha256_bytes(data) != seg["csv_sha256"]:
+                raise Refusal("STATE_INTEGRITY", f"segment {symbol} of batch {bsha[:12]}… changed after the ledger was "
+                              "verified")
+            for fr in self._files.get((bsha, symbol), ()):
+                for k in ("archive_sha256", "checksum_sha256"):
+                    if not os.path.isfile(self.state.raw(fr[k])):
+                        raise Refusal("STATE_INTEGRITY", f"raw file {fr[k][:12]}… of {symbol} {fr['date']} is missing")
+            seg_rows = RD.csv_to_rows(data)
+            if len(seg_rows) != seg["rows"]:
+                raise Refusal("STATE_INTEGRITY", f"segment {symbol} of batch {bsha[:12]}… has {len(seg_rows)} rows, "
+                              f"not the recorded {seg['rows']}")
+            rows += seg_rows
+            used.append(seg["csv_sha256"])
+        fp = sha256_bytes(canonical({"policy_sha256": policy_sha256(), "segments": used}).encode())
+        if used != s["segments"] or fp != s["fingerprint"] or len(rows) != s["bars"]:
+            raise Refusal("STATE_INTEGRITY", f"{role} {symbol}: the segments read do not match the ledger's series")
         rows.sort(key=lambda r: r["created_at"])
         data = RD.rows_to_csv(rows)
-        return {"role": role, "symbol": symbol, "csv": data, "rows": len(rows), "fingerprint": s["fingerprint"],
+        self._check_unchanged()
+        self.reads += 1
+        return {"role": role, "symbol": symbol, "csv": data, "rows": len(rows), "fingerprint": fp,
                 "purpose": "development and calibration only" if role == EXPLORATION else
                 "warm-up screens and lookbacks only"}
+
+    def confirm(self) -> None:
+        """End of the command's reads: re-verify the whole ledger and the marks, then close the reader."""
+        self._check_unchanged()
+        self.state.ledger()
+        self._check_unchanged()
+        self._closed = True
 
 
 # ===================================================================================== bundle evaluation

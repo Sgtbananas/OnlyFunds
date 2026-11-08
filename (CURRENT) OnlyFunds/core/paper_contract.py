@@ -264,15 +264,17 @@ class CalibrationPaths:
 
 
 def load_rows(plan: Dict[str, Any], intake_state: str, through: date) -> Dict[str, List[Dict[str, Any]]]:
-    """Each pinned pair's bars from the warm-up start through ``through`` (never later), read via the intake."""
-    st = MI.IntakeState(intake_state)
+    """Each pinned pair's bars from the warm-up start through ``through`` (never later), read via the intake with one
+    verified reader for this call: each series is re-hashed as it is read and the ledger is re-verified at the end."""
+    reader = MI.IntakeState(intake_state).reader()
     lo, hi = day_ms(date.fromisoformat(plan["protocol"]["warmup_first"])), day_ms(through)
     out = {}
     for sym, fp in sorted(plan["universe"]["symbols"].items()):
-        s = st.read_series(MI.EXPLORATION, sym)
+        s = reader.read_series(MI.EXPLORATION, sym)
         if s["fingerprint"] != fp:
             raise Refusal("INPUT_MISMATCH", f"{sym}: the intake series changed while reading")
         out[sym] = [r for r in RD.csv_to_rows(s["csv"]) if lo <= r["created_at"] <= hi]
+    reader.confirm()
     return out
 
 
