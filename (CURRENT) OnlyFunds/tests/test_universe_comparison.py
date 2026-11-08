@@ -684,7 +684,8 @@ def test_nothing_outside_the_tests_imports_the_harness():
                 if re.search(r"universe_comparison", open(path, encoding="utf-8", errors="replace").read()):
                     importers.append(os.path.relpath(path, APP).replace(os.sep, "/"))
     # approved (PAPER-WIRE): the offline paper-test evaluator is the one allowed importer
-    assert importers in ([], ["core/paper_wire.py"])
+    # approved (P3 DEV-ESTIMATE): the offline DEV estimate reuses the screen, arm choice and decisions unchanged
+    assert importers in ([], ["core/paper_wire.py"], ["core/dev_estimate.py", "core/paper_wire.py"])
 
 
 def test_live_trading_is_still_locked():

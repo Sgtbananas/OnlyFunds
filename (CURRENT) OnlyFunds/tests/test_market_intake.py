@@ -728,8 +728,11 @@ def test_nothing_outside_the_tests_imports_the_intake():
     # importer; nothing outside the tests may import the calibration module itself
     # approved (PAPER-WIRE): the paper-test input contract reads data through the intake; the evaluator names the
     # intake's source file in its pinned method-source list
+    # approved (P3 DEV-ESTIMATE): the offline DEV estimate reads EXPLORATION through the intake's verified reader
     assert hits in ([], ["core/cost_calibration.py"],
-                    ["core/cost_calibration.py", "core/paper_contract.py", "core/paper_wire.py"])
+                    ["core/cost_calibration.py", "core/paper_contract.py", "core/paper_wire.py"],
+                    ["core/cost_calibration.py", "core/dev_estimate.py", "core/paper_contract.py",
+                     "core/paper_wire.py"])
 
 
 def test_live_trading_is_still_locked():

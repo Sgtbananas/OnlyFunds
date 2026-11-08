@@ -437,7 +437,8 @@ def test_nothing_outside_the_tests_imports_the_calibration():
                              r"^\s*import cost_calibration\b", src, re.M):
                     hits.append(os.path.relpath(path, APP).replace(os.sep, "/"))
     # approved (PAPER-WIRE): the paper-test input contract reads the pinned calibration through this module
-    assert hits in ([], ["core/paper_contract.py"])
+    # approved (P3 DEV-ESTIMATE): the offline DEV estimate reads the pinned calibration run through this module
+    assert hits in ([], ["core/paper_contract.py"], ["core/dev_estimate.py", "core/paper_contract.py"])
 
 
 def test_rl1_and_confirmatory_gates_are_unchanged():
