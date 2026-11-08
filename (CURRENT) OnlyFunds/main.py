@@ -34,18 +34,24 @@ from core.core_signals import STRATEGY_NAMES, generate_signals
 from core.ml_filter import load_bundle, train_filter
 from core.paper_trader import LedgerBusy, LedgerCorrupt, LedgerModeMismatch, PaperTrader, quarantine_ledger
 from core.risk_manager import RiskManager
+from core.safety_halt import (EVENTS_FILE, HOLD_RELEASE_PHRASE, RESUME_PHRASE, clear_kill_switch, entry_status,
+                              read_halt, release_entry_hold)
+from core.safety_limits import MAX_OPEN_POSITIONS_CEILING, global_entry_hold
 from core.selection import load_approvals
 from core.strategy_approval import (APPROVED, EXPERIMENTAL, ml_bundle_problem, ml_bundle_status, ml_evidence_summary,
                                     paper_state_dir, resolve_ml_bundle, strategy_status)
 from core.trade_execution import LIVE_TRADING_LOCKED, PaperExecutor
 from utils.config import PROFILES, Config, build_settings
 from utils.helpers import BLACKLISTED_TOKENS
+from utils import user_settings
 
 STATE_DIR = os.environ.get("OF2_STATE_DIR") or os.path.join(APP_ROOT, "state")
 LOG_DIR = os.environ.get("OF2_LOG_DIR") or os.path.join(APP_ROOT, "logs")   # tests point this at a temp folder
 BACKTEST_RESULTS_FILE = os.path.join(STATE_DIR, "backtest_results.json")
 ML_MODEL_PATH = os.path.join(STATE_DIR, "ml_filter.pkl")
 KILL_SWITCH_FILE = os.path.join(STATE_DIR, "KILL_SWITCH")
+USER_SETTINGS_PATH = user_settings.settings_path(STATE_DIR)    # allow-listed preferences; config.yaml is never written
+SAFETY_EVENTS_PATH = os.path.join(STATE_DIR, EVENTS_FILE)
 INTERVALS = [i for i in ("5m", "15m", "30m", "1h", "4h", "1d") if i in INTERVAL_MAP]
 
 st.set_page_config(page_title="OnlyFunds 2", page_icon="📈", layout="wide")
@@ -159,9 +165,10 @@ if st.sidebar.button("🔄 Refresh pair list"):
     cached_universe.clear()
     st.rerun()
 cfg_pairs = list(tcfg.get("pairs", ["BTCUSDT"]))
-options = list(dict.fromkeys(cfg_pairs + universe))
+saved_pairs = user_settings.load(USER_SETTINGS_PATH).get("pairs") or []
+options = list(dict.fromkeys(cfg_pairs + saved_pairs + universe))
 pairs = st.sidebar.multiselect(f"Trading pairs ({len(universe)} live USDT pairs by volume)", options,
-                               default=[p for p in cfg_pairs if p in options] or options[:1])
+                               default=[p for p in (saved_pairs or cfg_pairs) if p in options] or options[:1])
 
 with st.sidebar.expander("Advanced overrides"):
     _, prof_defaults = build_settings(cfg, profile)
@@ -170,7 +177,11 @@ with st.sidebar.expander("Advanced overrides"):
     tp_mult = st.number_input("Take-profit (× ATR)", 0.3, 20.0, float(prof_defaults.exit_rules.tp_atr_mult), 0.1)
     use_trailing = st.checkbox("Trailing stop", value=prof_defaults.exit_rules.use_trailing)
     trail_mult = st.number_input("Trailing stop (× ATR)", 0.3, 10.0, float(prof_defaults.exit_rules.trail_atr_mult), 0.1)
-    max_positions = st.number_input("Max open positions", 1, 20, int(prof_defaults.risk.max_open_positions))
+    max_positions = st.number_input(
+        "Max open positions", 1, MAX_OPEN_POSITIONS_CEILING,
+        min(int(prof_defaults.risk.max_open_positions), MAX_OPEN_POSITIONS_CEILING),
+        help=f"Hard ceiling {MAX_OPEN_POSITIONS_CEILING} (the frozen, validated value). It can be lowered, never raised; "
+             "the paper trader enforces the same ceiling whatever this field says.")
 
 overrides = dict(interval=interval, strategy=strategy, threshold=threshold, stop_atr_mult=stop_mult,
                  tp_atr_mult=tp_mult, use_trailing=use_trailing, trail_atr_mult=trail_mult,
@@ -181,16 +192,18 @@ except ValueError as exc:
     st.error(f"Invalid settings: {exc}")
     st.stop()
 
-if st.sidebar.button("💾 Save as defaults"):
+# The frozen config/config.yaml is never written by the app (the T50/RS3 shadow stops if it changes). Only the
+# allow-listed preferences in utils.user_settings are saved; profile, strategy, interval and exits are session-only.
+if st.sidebar.button("💾 Save my pair selection", disabled=not pairs):
     try:
-        cfg.save({"trading": {"profile": profile, "strategy": strategy, "default_interval": interval,
-                              "pairs": pairs or cfg_pairs},
-                  "exits": {"stop_atr_mult": stop_mult, "tp_atr_mult": tp_mult, "trail_atr_mult": trail_mult,
-                            "use_trailing": use_trailing},
-                  "risk": {"max_open_positions": int(max_positions)}})
-        st.sidebar.success("Saved to config/config.yaml")
+        user_settings.save(USER_SETTINGS_PATH, {"pairs": list(pairs)})
+        if user_settings.load(USER_SETTINGS_PATH).get("pairs") == list(pairs):   # report only what is on disk
+            st.sidebar.success(f"Pair selection saved ({len(pairs)} pair(s)).")
+        else:
+            st.sidebar.error("Pair selection was not saved (read-back did not match).")
     except Exception as exc:
-        st.sidebar.error(f"Save failed: {exc}")
+        st.sidebar.error(f"Pair selection not saved: {exc}")
+st.sidebar.caption("Profile, strategy, interval and exit settings apply to this session only and are not saved.")
 
 st.sidebar.caption(f"Risk/trade {paper_settings.risk.risk_per_trade:.2%} · max position "
                    f"{paper_settings.risk.max_position_pct:.0%} · max exposure {paper_settings.risk.max_exposure_pct:.0%}")
@@ -452,6 +465,8 @@ with tab_paper:
         except Exception as exc:
             show_error("Could not open paper ledger", exc)
     held = list(trader.ledger["positions"]) if trader is not None else []
+    if st.session_state.pop("force_auto_off", False):   # set after the kill switch is cleared: never auto-resume
+        st.session_state["paper_auto"] = False
     c1, c2, c3 = st.columns([1, 1, 2])
     run_once = c1.button("▶ Run one step now", type="primary", disabled=trader is None or not (pairs or held))
     auto = c2.toggle("Auto-run", key="paper_auto", disabled=trader is None,
@@ -645,8 +660,16 @@ with tab_status:
     c2.markdown("**Exit rules**")
     c2.json(paper_settings.exit_rules.__dict__)
     risk_ctl = RiskManager(paper_settings.risk)
-    ks = risk_ctl.kill_switch_active()
-    st.markdown(f"**Kill switch:** {'🛑 ACTIVE' if ks else '✅ off'} (applies to both paper accounts)")
+    halt = read_halt(risk_ctl)
+    ks = halt.active
+    if ks:
+        st.error(f"**Kill switch: 🛑 ACTIVE** ({halt.kind.lower()} halt; applies to both paper accounts). "
+                 f"Reason recorded: {halt.reason}")
+    else:
+        st.markdown("**Kill switch:** off (applies to both paper accounts)")
+    ks_message = st.session_state.pop("ks_message", None)
+    if ks_message and not ks:   # shown only when the switch is verifiably off
+        st.success(ks_message)
     accounts = {}
     for mode in (APPROVED, EXPERIMENTAL):
         if mode == APPROVED or ledger_exists(mode):
@@ -658,6 +681,17 @@ with tab_status:
                 st.error(f"{mode} account: paper ledger cannot be read: {exc} (see the Paper trading tab)")
             except Exception as exc:
                 show_error(f"Status panel error ({mode} account)", exc)
+    n_approvals = cached_approval_count()
+    for mode, tr in accounts.items():   # what the backend says now; the UI never claims trading has resumed
+        try:
+            blocks = entry_status(tr, n_approvals if mode == APPROVED else None)
+        except Exception as exc:
+            blocks = [f"status unavailable ({type(exc).__name__})"]
+        if blocks:
+            st.warning(f"**{PAPER_MODE_LABELS[mode]}: new entries BLOCKED** ({'; '.join(blocks)}).")
+        else:
+            st.info(f"**{PAPER_MODE_LABELS[mode]}: no account-level block on new entries.** Entries still need a "
+                    "step to run, an entry signal and the per-trade checks.")
     try:
         b1, b2, b3 = st.columns(3)
         confirm_stop = b1.checkbox("Confirm emergency stop")
@@ -670,9 +704,7 @@ with tab_status:
             st.warning(f"Kill switch engaged; {len(closed)} paper position(s) closed across "
                        f"{len(accounts)} account(s)." + (f" Closed without a fresh price: {', '.join(stale)}."
                                                           if stale else ""))
-        if b2.button("Clear kill switch", disabled=not ks):
-            risk_ctl.clear_kill_switch()
-            st.success("Kill switch cleared.")
+        b2.caption("Clearing the kill switch is guarded: see below.")
         if b3.button("Reconcile paper ledger"):
             for mode, tr in accounts.items():
                 issues = tr.reconcile()
@@ -680,6 +712,43 @@ with tab_status:
                     st.error(f"{mode} account: " + "; ".join(issues))
                 else:
                     st.success(f"Ledger consistent ({mode} account).")
+        if ks:
+            with st.expander("Clear the kill switch (guarded)"):
+                st.markdown(
+                    "Clearing is refused unless **all** of these hold for **every** account shown here: it has a "
+                    "ledger and a recent, reliable completed step (run one step first if needed); a market price was "
+                    "recorded recently; no open positions or pending exits; the ledger reconciles; and it is not at "
+                    f"or beyond its {100 * risk_ctl.limits.max_drawdown_pct:.0f}% drawdown limit (the high-water mark "
+                    "is never reset). Clearing does **not** restart trading: new entries stay **on hold** in every "
+                    "account, including `run_paper.py`, until you resume them below, and Auto-run is switched off.")
+                phrase = st.text_input(f"Type {RESUME_PHRASE} to confirm", key="ks_phrase")
+                if st.button("Clear kill switch (after safety checks)", key="ks_clear"):
+                    result = clear_kill_switch(phrase, accounts, risk_ctl, SAFETY_EVENTS_PATH)
+                    if result.cleared and not risk_ctl.kill_switch_active():
+                        st.session_state["force_auto_off"] = True
+                        st.session_state["ks_message"] = result.message
+                        st.rerun()
+                    else:
+                        st.error(result.message + " Reasons: " + "; ".join(result.problems))
+        global_hold = global_entry_hold(KILL_SWITCH_FILE)   # covers every account, including ones created later
+        held_accounts = [m for m, tr in accounts.items() if tr.ledger.get("entry_hold")]
+        if (global_hold or held_accounts) and not ks:
+            with st.expander("Resume new entries (guarded)"):
+                st.markdown(
+                    "New entries are **on hold for every paper account** (including accounts created after the kill "
+                    "switch was cleared). Resuming re-runs every safety check (fresh data, reconciliation, no open "
+                    "positions or pending exits, drawdown limit) on every account. Exits and position management "
+                    "were never paused.")
+                hold_phrase = st.text_input(f"Type {HOLD_RELEASE_PHRASE} to confirm", key="hold_phrase")
+                if st.button("Resume new entries (after safety checks)", key="hold_release"):
+                    result = release_entry_hold(hold_phrase, accounts, risk_ctl, SAFETY_EVENTS_PATH)
+                    still_held = [m for m, tr in accounts.items() if tr.ledger.get("entry_hold")]
+                    if result.cleared and not still_held and not global_entry_hold(KILL_SWITCH_FILE):
+                        st.session_state["ks_message"] = result.message
+                        st.rerun()
+                    else:
+                        st.error(result.message + " Reasons: " + "; ".join(result.problems or
+                                                                          ["entry hold still recorded"]))
         with st.expander("Reset paper account"):
             reset_mode = st.selectbox("Account", list(accounts) or [APPROVED], format_func=PAPER_MODE_LABELS.get)
             new_cap = st.number_input("New starting capital (USDT)", 10.0, 1e7, float(paper_settings.initial_capital))

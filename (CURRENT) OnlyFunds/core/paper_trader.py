@@ -45,6 +45,7 @@ from core.indicators import validate_ohlcv
 from core.meta_learner import StrategyRotation
 from core.positions import ExitRules, Position, close_trade_record, check_exit, planned_risk
 from core.risk_manager import RiskLimits, RiskManager
+from core.safety_limits import MAX_OPEN_POSITIONS_CEILING, global_entry_hold
 from core.strategy_approval import (APPROVED, EXPERIMENTAL, MODES, MLNotApproved, ml_bundle_problem,
                                     ml_bundle_status)
 from core.strategy_utils import within_trading_hours
@@ -273,6 +274,10 @@ class PaperTrader:
                                 "paper account")
         settings.use_ml = bool(settings.use_ml and ml_bundle is not None)
         self.ml_status = ml_state if settings.use_ml else "off"
+        if settings.risk.max_open_positions > MAX_OPEN_POSITIONS_CEILING:
+            logger.warning("max_open_positions %s is above the hard ceiling of %s; at most %s positions will be "
+                           "opened", settings.risk.max_open_positions, MAX_OPEN_POSITIONS_CEILING,
+                           MAX_OPEN_POSITIONS_CEILING)
         self.settings = settings
         if settings.mode == APPROVED and entry_gate is None:
             from core.strategy_approval import ApprovalGate
@@ -376,7 +381,13 @@ class PaperTrader:
 
     def reset(self, initial_capital: Optional[float] = None) -> None:
         with ledger_lock(self.ledger_path):
+            try:                                   # a reset must never lift a post-kill-switch entry hold
+                hold = self._load().get("entry_hold") or self.ledger.get("entry_hold")
+            except LedgerCorrupt:
+                hold = self.ledger.get("entry_hold")
             self.ledger = new_ledger(initial_capital or self.settings.initial_capital, self.settings.mode)
+            if hold:
+                self.ledger["entry_hold"] = hold
             self.rotation = StrategyRotation()
             self.save()
 
@@ -488,7 +499,30 @@ class PaperTrader:
         return self._decide(pos.pair, "SELL", reason, price=res.price, qty=res.qty, pnl=rec["pnl"],
                             client_id=res.client_id)
 
+    def _ceiling_block(self) -> str:
+        """Reason new entries are refused by the hard open-position ceiling, or "" if they are not."""
+        n = len(self.ledger["positions"])
+        if n >= MAX_OPEN_POSITIONS_CEILING:
+            return (f"open-position ceiling reached ({n} open; hard limit {MAX_OPEN_POSITIONS_CEILING}, which no "
+                    "setting can raise)")
+        return ""
+
+    def _hold_block(self) -> str:
+        """Reason new entries are on hold after a kill-switch clear (see core.safety_halt), or "".
+
+        Two sources, either one blocks: the GLOBAL hold next to the shared kill-switch file (covers every account
+        sharing that kill switch, including accounts created after the clear, in every process), and this ledger's own
+        hold record. Read fresh on every call, so a running process sees a hold set by another one."""
+        hold = global_entry_hold(self.settings.risk.kill_switch_file) or self.ledger.get("entry_hold")
+        if not hold:
+            return ""
+        reason = hold.get("reason") if isinstance(hold, dict) else None
+        return f"entries on hold: {reason or 'kill switch was cleared; resume entries with the guarded action'}"
+
     def _buy(self, pair: str, row: pd.Series, ref_price: float, bar_volume: Optional[float] = None) -> Dict[str, Any]:
+        ceiling = self._ceiling_block() or self._hold_block()   # last line of defence for any caller of this path
+        if ceiling:
+            return self._decide(pair, "BLOCKED", ceiling)
         rules = self.settings.exit_rules
         atr = float(row["ATR"])
         if not valid_price(ref_price) or not (math.isfinite(atr) and atr > 0):
@@ -552,6 +586,9 @@ class PaperTrader:
         self._entry_block = f"ledger reconciliation failed: {'; '.join(issues)}" if issues else ""
         if issues:
             logger.error(self._entry_block)
+        hold = self._hold_block()   # set by core.safety_halt when the kill switch is cleared; exits still run
+        if hold:
+            self._entry_block = f"{self._entry_block}; {hold}" if self._entry_block else hold
         selected = list(pairs)
         held = list(self.ledger["positions"])
         # Open positions first, selected or not: exits never depend on the pair selection, and no entry is
@@ -803,6 +840,9 @@ class PaperTrader:
                                                  self.executor.fee_for(pair), s.slippage_pct, s.stop_slippage_pct)
         if not ok:
             return reject("BLOCKED", why)
+        ceiling = self._ceiling_block()   # only reachable when settings allow more than the hard ceiling
+        if ceiling:
+            return reject("BLOCKED", ceiling)
         vol = float(df["Volume"].iloc[-1]) if "Volume" in df.columns else None
         out = self._buy(pair, last, ref_buy, vol)
         out.setdefault("bid", bid)       # the quote the fill was made against (execution-quality monitoring)

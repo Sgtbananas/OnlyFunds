@@ -89,7 +89,14 @@ def test_status_controls(app_env):
     at.run()
     button(at, "🛑 Emergency stop").click().run()
     assert os.path.exists(os.path.join(app_env, "state", "KILL_SWITCH"))
+    # S1a: clearing is guarded (typed phrase + safety checks); see test_kill_switch_clearing_is_guarded_in_ui.
+    # Clearing needs recorded evidence of a recent step with fresh prices, so run one step first (entries stay
+    # blocked by the kill switch).
+    button(at, "▶ Run one step now").click().run()
+    at.run()   # the guarded clearing panel is shown once the page sees the active switch
+    at.text_input(key="ks_phrase").input("RESUME TRADING").run()
     button(at, "Clear kill switch").click().run()
+    assert not at.exception, [e.value for e in at.exception]
     assert not os.path.exists(os.path.join(app_env, "state", "KILL_SWITCH"))
 
 
@@ -193,3 +200,126 @@ def test_app_log_goes_to_test_folder(app_env):
     project_logs = os.path.abspath(os.path.join(os.path.dirname(APP), "logs"))
     assert files, "the app should have installed its log handler"
     assert all(not f.startswith(project_logs + os.sep) for f in files), files
+
+
+# ---------------------------------------------------------------- S1a: safety controls in the UI
+CONFIG_YAML = os.path.join(os.path.dirname(APP), "config", "config.yaml")
+
+
+def _sha(path):
+    import hashlib
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def test_save_defaults_removed_and_only_pairs_are_saved(app_env):
+    before = _sha(CONFIG_YAML)
+    at = run_app()
+    labels = [b.label for b in at.sidebar.button]
+    assert not any("Save as defaults" in lbl for lbl in labels), labels
+    button(at, "💾 Save my pair selection").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any("Pair selection saved" in s.value for s in at.sidebar.success)
+    saved = json.loads((app_env / "state" / "user_settings.json").read_text())
+    assert set(saved) == {"pairs"} and saved["pairs"]
+    assert _sha(CONFIG_YAML) == before, "the frozen config must never be written by the app"
+    at2 = run_app()   # the saved selection is the next session's default
+    assert at2.sidebar.multiselect[0].value == saved["pairs"]
+
+
+def test_max_open_positions_input_is_capped_at_three(app_env):
+    at = run_app()
+    box = [n for n in at.number_input if n.label == "Max open positions"]
+    assert box and box[0].max == 3 and box[0].value <= 3
+
+
+def _engage_and_open_clear_panel(app_env):
+    at = run_app()
+    for cb in at.checkbox:
+        if cb.label == "Confirm emergency stop":
+            cb.check()
+    at.run()
+    button(at, "🛑 Emergency stop").click().run()
+    assert os.path.exists(os.path.join(app_env, "state", "KILL_SWITCH"))
+    at.run()
+    return at
+
+
+def test_kill_switch_clearing_is_guarded_in_ui(app_env):
+    ks = os.path.join(app_env, "state", "KILL_SWITCH")
+    at = _engage_and_open_clear_panel(app_env)
+    assert any("Kill switch: 🛑 ACTIVE" in e.value for e in at.error)
+    assert any("new entries BLOCKED" in w.value and "kill switch active" in w.value for w in at.warning)
+    # no step has ever been recorded for this account: even the right phrase is refused (fail-closed freshness)
+    at.text_input(key="ks_phrase").input("RESUME TRADING").run()
+    button(at, "Clear kill switch").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert os.path.exists(ks)
+    assert any("Kill switch NOT cleared" in e.value and "no completed step recorded" in e.value for e in at.error)
+    # one step records fresh prices (entries stay blocked by the kill switch)
+    button(at, "▶ Run one step now").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert os.path.exists(ks)
+    # wrong phrase: refused, still active, no success and no "resumed" claim anywhere
+    at.text_input(key="ks_phrase").input("resume").run()
+    button(at, "Clear kill switch").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert os.path.exists(ks)
+    assert any("Kill switch NOT cleared" in e.value and "phrase" in e.value for e in at.error)
+    assert not any("cleared" in s.value.lower() for s in at.success)
+    page = " ".join(x.value for x in list(at.success) + list(at.info) + list(at.markdown))
+    assert "resumed" not in page.replace("NOT resumed", "")
+    events = [json.loads(x) for x in (app_env / "state" / "safety_events.jsonl").read_text().splitlines()]
+    assert events[-1]["action"] == "KILL_SWITCH_CLEAR_REFUSED"
+    # correct phrase with every check passing: cleared, verified, auto-run off, and still no "resumed" claim
+    at.text_input(key="ks_phrase").input("RESUME TRADING").run()
+    button(at, "Clear kill switch").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert not os.path.exists(ks)
+    msg = [s.value for s in at.success if "Kill switch cleared" in s.value]
+    assert msg and "has NOT resumed" in msg[0] and "on hold" in msg[0]
+    assert at.session_state["paper_auto"] is False
+    events = [json.loads(x) for x in (app_env / "state" / "safety_events.jsonl").read_text().splitlines()]
+    assert events[-1]["action"] == "KILL_SWITCH_CLEARED"
+    led = json.loads((app_env / "state" / "paper" / "paper_ledger.json").read_text())
+    assert led["entry_hold"], "clearing puts new entries on hold in the ledger (every process sees it)"
+    assert (app_env / "state" / "ENTRY_HOLD.json").exists(), "and records the global hold for every account"
+    assert any("new entries BLOCKED" in w.value and "entries on hold" in w.value for w in at.warning)
+    # resuming entries is a separate guarded action: wrong phrase refused, right phrase lifts the hold
+    at.text_input(key="hold_phrase").input("go").run()
+    button(at, "Resume new entries").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any("Entries NOT resumed" in e.value for e in at.error)
+    assert json.loads((app_env / "state" / "paper" / "paper_ledger.json").read_text())["entry_hold"]
+    at.text_input(key="hold_phrase").input("RESUME ENTRIES").run()
+    button(at, "Resume new entries").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert "entry_hold" not in json.loads((app_env / "state" / "paper" / "paper_ledger.json").read_text())
+    assert not (app_env / "state" / "ENTRY_HOLD.json").exists(), "the global hold is removed only by the release"
+    assert any("Entry hold lifted" in s.value for s in at.success)
+
+
+def test_kill_switch_not_cleared_in_ui_while_a_position_is_open(app_env):
+    from core.paper_trader import PaperSettings, PaperTrader
+    from core.positions import Position
+    from core.risk_manager import RiskLimits
+    ks = os.path.join(app_env, "state", "KILL_SWITCH")
+    os.makedirs(os.path.dirname(ks), exist_ok=True)
+    with open(ks, "w", encoding="utf-8") as f:
+        f.write("manual emergency stop from UI")
+    d = app_env / "state" / "paper_experimental"
+    t = PaperTrader(PaperSettings(mode="experimental", risk=RiskLimits(kill_switch_file="")), str(d),
+                    data_fn=lambda *a: None)
+    px = float(DATA["BTCUSDT"]["Close"].iloc[-1])
+    pos = Position(pair="BTCUSDT", qty=0.1, entry_price=px, entry_time="2025-01-01T00:00:00+00:00", entry_fee=0.0,
+                   atr_at_entry=px * 0.01, stop_loss=px * 0.97, take_profit=px * 1.1)
+    t.ledger["cash"] -= pos.cost_basis
+    t.ledger["positions"]["BTCUSDT"] = pos.to_dict()
+    t.save()
+    at = run_app()
+    at.text_input(key="ks_phrase").input("RESUME TRADING").run()
+    button(at, "Clear kill switch").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert os.path.exists(ks)
+    assert any("Kill switch NOT cleared" in e.value and "open position" in e.value for e in at.error)
+    assert not any("Kill switch cleared" in s.value for s in at.success)
