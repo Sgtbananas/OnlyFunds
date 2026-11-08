@@ -18,6 +18,9 @@ class CoinExWsFeed:
         self._reconnect_delay = reconnect_delay
 
     def start(self):
+        # CoinEx is retired from active venue options: refuse before any connection is attempted.
+        from core import venues
+        venues.require_active("coinex", "CoinEx websocket feed")
         self._running = True
         thread = threading.Thread(target=lambda: asyncio.run(self._run()))
         thread.daemon = True

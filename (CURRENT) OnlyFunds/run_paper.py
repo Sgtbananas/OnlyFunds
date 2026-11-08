@@ -1,5 +1,8 @@
 """Headless paper trading loop (simulated orders on live CoinEx data).
 
+CoinEx is retired from active venue options (core.venues) and no substitute venue is selected, so this
+runner refuses to start (exit code 4) with the reason. It opens no ledger and creates no exchange client.
+
     python run_paper.py                      # config pairs, forever
     python run_paper.py --pairs BTCUSDT ETHUSDT --interval 15m --steps 10
     python run_paper.py --metrics-port 8000  # expose Prometheus metrics
@@ -24,6 +27,7 @@ import time
 APP_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_ROOT)
 
+from core import venues  # noqa: E402
 from core.core_data import get_client  # noqa: E402
 from core.paper_trader import LedgerBusy, LedgerCorrupt, LedgerModeMismatch, PaperTrader  # noqa: E402
 from core.ml_filter import load_bundle  # noqa: E402
@@ -64,6 +68,11 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     assert LIVE_TRADING_LOCKED, "run_paper.py only supports paper trading"
+    try:
+        venues.require_active(venues.CORE_DATA_VENUE, "paper trading (run_paper.py)")
+    except venues.VenueUnavailable as exc:
+        logging.critical("%s Paper trading was not started; no ledger was opened.", venues.refusal_line(exc))
+        return venues.EXIT_VENUE_UNAVAILABLE
     try:
         from dotenv import load_dotenv
         load_dotenv(os.path.join(APP_ROOT, ".env"))

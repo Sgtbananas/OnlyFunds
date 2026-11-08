@@ -9,6 +9,7 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from core import venues  # noqa: E402
 from core.core_data import fetch_klines  # noqa: E402
 from core.ml_filter import MODEL_PATH, train_filter  # noqa: E402
 from utils.config import build_settings, load_config  # noqa: E402
@@ -19,6 +20,11 @@ def main(argv=None):
     ap.add_argument("--pairs", nargs="+")
     ap.add_argument("--interval")
     a = ap.parse_args(argv)
+    try:
+        venues.require_active(venues.CORE_DATA_VENUE, "continuous_learning market data")
+    except venues.VenueUnavailable as exc:
+        print(venues.refusal_line(exc))
+        return venues.EXIT_VENUE_UNAVAILABLE
     cfg = load_config()
     bt, _ = build_settings(cfg, None, {"interval": a.interval} if a.interval else None)
     frames = {}

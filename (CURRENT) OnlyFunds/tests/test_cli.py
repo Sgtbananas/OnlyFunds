@@ -10,6 +10,7 @@ import requests
 
 from core import coinex_client as cx
 from core import core_data
+from core import venues
 from tests.synthetic import synthetic_ohlcv
 
 APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,6 +29,10 @@ def fake_exchange(tmp_path, monkeypatch):
     monkeypatch.setattr(cx.CoinExClient, "get_klines",
                         lambda self, m, interval="5m", limit=500, **k: DATA[m].tail(limit).reset_index(drop=True))
     core_data._client = None
+    # CoinEx is retired (core.venues), so the runners refuse to start. Here the exchange is faked in-process, so
+    # the fake stands in for an active venue and the runners' other rules stay under test. The real refusal is
+    # tested in tests/test_venue_retirement.py.
+    monkeypatch.setattr(venues, "require_active", lambda selection, purpose="": venues.normalise(selection))
     return tmp_path
 
 

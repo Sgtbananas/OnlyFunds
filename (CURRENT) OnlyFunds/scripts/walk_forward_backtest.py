@@ -10,6 +10,7 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from core.autotune import walk_forward  # noqa: E402
+from core import venues  # noqa: E402
 from core.core_data import fetch_klines  # noqa: E402
 from utils.config import APP_ROOT, build_settings, load_config  # noqa: E402
 
@@ -21,6 +22,11 @@ def main(argv=None):
     ap.add_argument("--profile")
     ap.add_argument("--folds", type=int, default=4)
     a = ap.parse_args(argv)
+    try:
+        venues.require_active(venues.CORE_DATA_VENUE, "walk_forward_backtest market data")
+    except venues.VenueUnavailable as exc:
+        print(venues.refusal_line(exc))
+        return venues.EXIT_VENUE_UNAVAILABLE
     cfg = load_config()
     bt, _ = build_settings(cfg, a.profile, {"interval": a.interval} if a.interval else None)
     out = {}

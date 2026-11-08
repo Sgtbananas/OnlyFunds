@@ -17,7 +17,12 @@ BLACKLISTED_TOKENS = {
 }
 
 def get_volatile_pairs(limit=10, interval="1h", market="USDT", min_volume=50000, min_change=1.0):
-    """Top USDT pairs by 24h |change| x quote volume, excluding blacklisted tokens (CoinEx API v2)."""
+    """Top USDT pairs by 24h |change| x quote volume, excluding blacklisted tokens (CoinEx API v2).
+
+    CoinEx is retired from active venue options: raises ``core.venues.VenueUnavailable`` with the reason
+    (before, any failure returned an empty list without saying why)."""
+    from core import venues
+    venues.require_active(venues.CORE_DATA_VENUE, "volatile pair scan")
     try:
         from core.core_data import get_client
         client = get_client()

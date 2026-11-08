@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 import pandas as pd  # noqa: E402
 
 from core.backtester import run_backtest, run_out_of_sample  # noqa: E402
+from core import venues  # noqa: E402
 from core.core_data import fetch_klines  # noqa: E402
 from utils.config import APP_ROOT, build_settings, load_config  # noqa: E402
 
@@ -25,6 +26,11 @@ def main(argv=None):
     ap.add_argument("--limit", type=int, default=1000)
     ap.add_argument("--oos", action="store_true", help="report in-sample vs out-of-sample (70/30)")
     a = ap.parse_args(argv)
+    try:
+        venues.require_active(venues.CORE_DATA_VENUE, "backtest_suite market data")
+    except venues.VenueUnavailable as exc:
+        print(venues.refusal_line(exc))
+        return venues.EXIT_VENUE_UNAVAILABLE
     cfg = load_config()
     bt, _ = build_settings(cfg, a.profile, {"interval": a.interval} if a.interval else None)
     rows, results = [], []

@@ -14,19 +14,25 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from core.autotune import _apply, _confirm  # noqa: E402
 from core.backtester import run_backtest  # noqa: E402
+from core import venues  # noqa: E402
 from core.core_data import fetch_klines  # noqa: E402
 from core.indicators import warmup_bars  # noqa: E402
 from utils.config import APP_ROOT, build_settings, load_config  # noqa: E402
 
 
 def main(argv=None):
-    import optuna
-
     ap = argparse.ArgumentParser()
     ap.add_argument("--pair", default="BTCUSDT")
     ap.add_argument("--interval")
     ap.add_argument("--trials", type=int, default=50)
     a = ap.parse_args(argv)
+    try:
+        venues.require_active(venues.CORE_DATA_VENUE, "Optuna_tune market data")
+    except venues.VenueUnavailable as exc:
+        print(venues.refusal_line(exc))
+        return venues.EXIT_VENUE_UNAVAILABLE
+    import optuna
+
     cfg = load_config()
     base, _ = build_settings(cfg, None, {"interval": a.interval} if a.interval else None)
     df = fetch_klines(a.pair, base.interval, 1000)

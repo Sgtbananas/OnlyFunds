@@ -37,6 +37,8 @@ PARAM_SPACE = {
 }
 
 def load_klines(pair, interval, lookback):
+    from core import venues  # CoinEx is retired from active venue options: refuse with the reason
+    venues.require_active(venues.CORE_DATA_VENUE, "walk-forward market data")
     df = fetch_klines(pair, interval, lookback)
     df = df.copy()
     df.index = pd.to_datetime(df.index)
