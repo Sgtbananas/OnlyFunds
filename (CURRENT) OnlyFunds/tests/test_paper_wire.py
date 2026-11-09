@@ -500,9 +500,11 @@ def test_nothing_outside_the_tests_imports_the_paper_modules():
     # approved (P3 DEV-ESTIMATE): the offline DEV estimate reuses the input contract's rule keys and the evaluator's
     # per-pair cost simulation unchanged
     # approved (P4 ACCESS-PREP): the two-phase paper plan reuses the input contract and the evaluator unchanged
+    # approved (P5A): the two-phase verifier reuses the input contract and the single-phase verifier's cost path
     allowed = {"paper_contract": {"core/paper_wire.py", "core/paper_verify.py", "core/dev_estimate.py",
-                                  "core/paper_access.py"},
-               "paper_wire": {"core/dev_estimate.py", "core/paper_access.py"}, "paper_verify": set()}
+                                  "core/paper_access.py", "core/paper_access_verify.py"},
+               "paper_wire": {"core/dev_estimate.py", "core/paper_access.py"},
+               "paper_verify": {"core/paper_access_verify.py"}}
     hits = {k: set() for k in allowed}
     for d, dirs, files in os.walk(APP):
         dirs[:] = [x for x in dirs if x not in ("tests", "state", "logs", "docs", "__pycache__", ".git")]

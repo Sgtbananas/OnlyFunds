@@ -470,7 +470,8 @@ def test_nothing_outside_the_tests_imports_the_verifier():
                 if "comparison_verifier" in open(path, encoding="utf-8", errors="replace").read():
                     hits.append(os.path.relpath(path, APP).replace(os.sep, "/"))
     # approved (PAPER-WIRE): the offline paper-test verifier reuses its primitives and is the one allowed importer
-    assert hits in ([], ["core/paper_verify.py"])
+    # approved (P5A): the two-phase verifier reuses the same primitives; nothing outside the tests imports it
+    assert hits in ([], ["core/paper_verify.py"], ["core/paper_access_verify.py", "core/paper_verify.py"])
 
 
 def test_live_trading_is_still_locked():
