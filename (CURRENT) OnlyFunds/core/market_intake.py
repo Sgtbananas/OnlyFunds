@@ -47,6 +47,15 @@ integrity, changed policy, a state change during the command, unsafe state folde
 **Reads:** a command that reads many series uses one ``SeriesReader``: the ledger is verified once per command, each
 series is re-hashed against it as it is read, and the ledger is verified again before anything is written from it.
 
+**HOLDOUT stays sealed** except through one path (P4 ACCESS-PREP): the paper-test evaluator (``core.paper_access``),
+after registration and all its gates, opens it **once** with ``open_holdout``. That writes an access record
+(``access/<sha256>.json``: plan, registration, approval and anchor hashes, the window and the fingerprint of every
+served series) and a ``HOLDOUT_OPENED`` journal line. Only a reader made with that record's hash serves HOLDOUT, only
+for the listed series, unchanged, and only bars inside the window. A second access record (another plan, or the same
+plan with different contents) is refused (``HOLDOUT_REUSED``), so the holdout is used once across all plans. REAL
+access records are refused in this code version (``REAL_HOLDOUT_SERVING = False``); fixture records may list only
+fixture symbols (``ZZ…USDT``).
+
 Reused: RL1's bar checks and CSV format (``core.research_engine.datasets``) and RL0's write-once files, lock and
 hash chain (``core.research_engine.jobs``). Neither is changed. Nothing outside the tests imports this module.
 """
@@ -117,6 +126,13 @@ POLICY: Dict[str, Any] = {
 
 FRESH_FROM_DT = datetime(2027, 1, 1, tzinfo=timezone.utc)
 HOLDOUT_FROM_DT = datetime(2027, 5, 1, tzinfo=timezone.utc)
+
+# HOLDOUT access (P4): once, for one registered plan, by the paper-test evaluator only
+ACCESS_SCHEMA = "of2.holdout_access.v1"
+HOLDOUT_OPENER = "core.paper_access.evaluate"
+REAL_HOLDOUT_SERVING = False        # a REAL holdout is never served by this code version
+FIXTURE_SYMBOL_PREFIX = "ZZ"        # the fixture symbols (the calibration's FIXTURE_PREFIX; a test checks they agree)
+MISSING_WAIT_DAYS = 7               # a day is due (and can be missing) 7 days after its bar closes
 
 MAX_MANIFEST_BYTES = 64 << 20
 MAX_ARCHIVE_BYTES = 1 << 20
@@ -382,6 +398,9 @@ class IntakeState:
     def rejection_path(self, sha: str) -> str:
         return os.path.join(self.dir, "rejections", sha + ".json")
 
+    def access_path(self, sha: str) -> str:
+        return os.path.join(self.dir, "access", sha + ".json")
+
     # ----- journal (RL0's chain scheme)
     def journal(self) -> List[Dict[str, Any]]:
         if not os.path.lexists(self.journal_path):
@@ -463,7 +482,7 @@ class IntakeState:
         events = self.journal()
         series: Dict[Tuple[str, str], Dict[str, Any]] = {}
         days: Dict[Tuple[str, str, str], str] = {}
-        batches, rejections, calibration = {}, 0, None
+        batches, rejections, calibration, holdout_access = {}, 0, None, None
         for n, e in enumerate(events, 1):
             if e.get("policy_sha256") != policy_sha256():
                 raise Refusal("POLICY_CHANGED", f"journal line {n} was written under another policy")
@@ -484,6 +503,10 @@ class IntakeState:
                 if calibration is not None:
                     raise Refusal("STATE_INTEGRITY", "more than one calibration pin")
                 calibration = self._read_calibration(e, full)
+            elif kind == "HOLDOUT_OPENED":
+                if holdout_access is not None:
+                    raise Refusal("STATE_INTEGRITY", "the holdout was opened more than once")
+                holdout_access = self._read_access(e)
             elif kind in ("BATCH_REJECTED", "CALIBRATION_REJECTED"):
                 path = self.rejection_path(e.get("rejection_sha256", ""))
                 if not os.path.lexists(path) or sha256_bytes(_read_regular(path, MAX_MANIFEST_BYTES)) != \
@@ -503,7 +526,20 @@ class IntakeState:
                 notes.append(f"batches/{name}: written by an interrupted import (no journal line); it is reused "
                              "only if the same bundle is imported again")
         return {"events": events, "series": series, "days": days, "batches": batches, "rejections": rejections,
-                "calibration": calibration, "notes": notes}
+                "calibration": calibration, "holdout_access": holdout_access, "notes": notes}
+
+    def _read_access(self, e: Dict[str, Any]) -> Dict[str, Any]:
+        sha = e.get("access_sha256", "")
+        try:
+            raw = _read_regular(self.access_path(sha), MAX_CALIBRATION_BYTES)
+            if sha256_bytes(raw) != sha:
+                raise ValueError("record hash")
+            rec = json.loads(raw.decode("utf-8"))
+            if rec.get("plan_sha256") != e.get("plan_sha256"):
+                raise ValueError("plan")
+        except (OSError, ValueError, AttributeError) as ex:
+            raise Refusal("STATE_INTEGRITY", f"holdout access record {sha[:12]}… failed its check ({ex})")
+        return {"sha256": sha, "opened_at": e["time"], "record": rec}
 
     def _read_result(self, e: Dict[str, Any]) -> Dict[str, Any]:
         sha = e.get("batch_sha256", "")
@@ -571,14 +607,43 @@ class IntakeState:
         return out[0], out[1]
 
     # ----- reading accepted data (one role at a time; HOLDOUT stays sealed)
-    def reader(self) -> "SeriesReader":
-        """A reader for the series reads of one command: the ledger is verified once, here."""
-        return SeriesReader(self)
+    def reader(self, holdout_access: Optional[str] = None) -> "SeriesReader":
+        """A reader for the series reads of one command: the ledger is verified once, here. ``holdout_access`` (the
+        paper-test evaluator only) is the SHA-256 of the access record the holdout was opened with."""
+        return SeriesReader(self, holdout_access)
+
+    # ----- the once-only HOLDOUT opening (the paper-test evaluator only, after its gates)
+    def open_holdout(self, record: bytes, now: datetime) -> Dict[str, Any]:
+        """Open the HOLDOUT once, for one registered paper plan. The caller (``core.paper_access.evaluate``) has
+        already checked the registration, the anchor, the typed approval and every gate; this re-checks what the
+        intake itself can see and records the opening. The same record again is a no-op (an interrupted evaluation
+        retried); any other record is refused: the holdout is never served to a second plan."""
+        sha = sha256_bytes(record)
+        with held_lock(self.lock_path, self.lock_timeout):
+            led = self.ledger()
+            opened = led["holdout_access"]
+            if opened is not None:
+                if opened["sha256"] == sha:
+                    return {"status": "ALREADY_OPENED", "access_sha256": sha, "opened_at": opened["opened_at"]}
+                raise Refusal("HOLDOUT_REUSED", f"the holdout was already opened once, for plan "
+                              f"{opened['record']['plan_sha256'][:12]}…; it is never served to another plan or "
+                              "under another access record")
+            try:
+                rec = _strict_json(record)
+            except (ValueError, UnicodeDecodeError) as e:
+                raise Refusal("ACCESS_REFUSED", f"the access record is not strict JSON ({e})")
+            code, why = _check_access(rec, led, now)
+            if code:
+                raise Refusal(code, why)
+            self._put(self.access_path(sha), record)
+            self._append("HOLDOUT_OPENED", now, access_sha256=sha, plan_sha256=rec["plan_sha256"], mode=rec["mode"],
+                         symbols=sorted(rec["symbols"]))
+            return {"status": "OPENED", "access_sha256": sha, "opened_at": iso(now)}
 
     def read_series(self, role: str, symbol: str) -> Dict[str, Any]:
         """The verified RL1-format CSV of one symbol in one role, as a one-off read (verifies the whole ledger first).
-        Commands that read many series use one ``reader()`` instead. Roles are never mixed. HOLDOUT is not served:
-        only its fingerprint is reported until a separately approved paper-test wiring batch."""
+        Commands that read many series use one ``reader()`` instead. Roles are never mixed. This one-off read never
+        serves HOLDOUT: only the evaluator's reader, under the once-only access record, does."""
         _check_served_role(role)
         return self.reader().read_series(role, symbol)
 
@@ -588,6 +653,56 @@ def _check_served_role(role: str) -> None:
         raise Refusal("HOLDOUT_SEALED", "holdout bars are not served by the intake; only fingerprints are reported")
     if role not in (EXPLORATION, WARMUP):
         raise Refusal("ROLE_REFUSED", f"role {role!r} is not served")
+
+
+def due_from(day: date) -> datetime:
+    """When ``day`` is due: its bar closes at the next midnight UTC, then the 7-day wait for late publication."""
+    d = day + timedelta(days=1 + MISSING_WAIT_DAYS)
+    return datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
+
+
+def _check_access(rec: Any, led: Dict[str, Any], now: datetime) -> Tuple[Optional[str], str]:
+    """The intake's own checks of a HOLDOUT access record. Returns (refusal code, detail) or (None, "")."""
+    keys = {"schema", "opened_by", "mode", "plan_sha256", "registration_sha256", "approval_sha256", "anchor_sha256",
+            "window", "symbols"}
+    if not isinstance(rec, dict) or set(rec) != keys or rec["schema"] != ACCESS_SCHEMA \
+            or rec["opened_by"] != HOLDOUT_OPENER:
+        return "ACCESS_REFUSED", f"the access record must be {ACCESS_SCHEMA} with exactly the keys {sorted(keys)}, " \
+            f"opened by {HOLDOUT_OPENER}"
+    if not all(isinstance(rec[k], str) and HEX64_RE.fullmatch(rec[k]) for k in
+               ("plan_sha256", "registration_sha256", "approval_sha256", "anchor_sha256")):
+        return "ACCESS_REFUSED", "the plan, registration, approval and anchor hashes must be SHA-256 values"
+    syms = rec["symbols"]
+    if not isinstance(syms, dict) or not syms or not all(
+            isinstance(k, str) and SYMBOL_RE.fullmatch(k) and isinstance(v, str) and HEX64_RE.fullmatch(v)
+            for k, v in syms.items()):
+        return "ACCESS_REFUSED", "symbols must map USDT pairs to their HOLDOUT fingerprints"
+    if rec["mode"] == "REAL":
+        if not REAL_HOLDOUT_SERVING:
+            return "REAL_ACCESS_DISABLED", "a REAL holdout is never served by this code version"
+    elif rec["mode"] != "FIXTURE":
+        return "ACCESS_REFUSED", "mode must be FIXTURE or REAL"
+    elif not all(s.startswith(FIXTURE_SYMBOL_PREFIX) for s in syms):
+        return "ACCESS_REFUSED", f"a FIXTURE access record may list only fixture ({FIXTURE_SYMBOL_PREFIX}…) symbols"
+    w = rec["window"]
+    try:
+        if not isinstance(w, dict) or set(w) != {"first", "last"}:
+            raise ValueError
+        first, last = date.fromisoformat(w["first"]), date.fromisoformat(w["last"])
+    except (TypeError, ValueError):
+        return "ACCESS_REFUSED", "window must be exactly {first, last} dates"
+    if first != HOLDOUT_FIRST or last < first:
+        return "ACCESS_REFUSED", f"the window must start on {HOLDOUT_FIRST.isoformat()} and not end before it"
+    if now < HOLDOUT_FROM_DT or now < due_from(last):
+        return "NOT_YET_ELIGIBLE", f"the holdout window ending {last.isoformat()} is due only from " \
+            f"{iso(due_from(last))} (its last bar plus the {MISSING_WAIT_DAYS}-day wait)"
+    if led["calibration"] is None:
+        return "ACCESS_REFUSED", "no calibration is pinned"
+    for s, fp in sorted(syms.items()):
+        got = led["series"].get((HOLDOUT, s))
+        if got is None or got["fingerprint"] != fp:
+            return "INPUT_MISMATCH", f"{s}: the HOLDOUT series differs from the access record"
+    return None, ""
 
 
 class SeriesReader:
@@ -601,14 +716,25 @@ class SeriesReader:
     - ``confirm()`` re-verifies the whole ledger at the end of the command, before anything is written from the
       reads, and closes the reader. The reader is never cached or shared: it lives only inside one command.
 
+    - HOLDOUT is served only by a reader made with the hash of the access record the holdout was opened with
+      (``open_holdout``), only for the series that record lists, only with the fingerprint it pins and only the
+      bars inside its window. Every other reader refuses HOLDOUT before reading anything.
+
     Full verification (``ledger(full=True)``, ``verify``) is unchanged."""
 
-    def __init__(self, state: IntakeState):
+    def __init__(self, state: IntakeState, holdout_access: Optional[str] = None):
         self.state = state
         marks = state._marks()
         self.ledger = state.ledger()
         if state._marks() != marks:
             raise Refusal("STATE_CHANGED", "the intake ledger changed while it was being verified; rerun the command")
+        self._holdout = None
+        if holdout_access is not None:
+            opened = self.ledger["holdout_access"]
+            if opened is None or opened["sha256"] != holdout_access:
+                raise Refusal("HOLDOUT_SEALED", "the holdout is served only under the access record it was opened "
+                              "with")
+            self._holdout = opened["record"]
         self._marks, self._closed, self.reads = marks, False, 0
         self._files: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
         for bsha, res in self.ledger["batches"].items():
@@ -623,7 +749,8 @@ class SeriesReader:
                           "pin ran meanwhile); nothing read in this command is used; rerun it")
 
     def read_series(self, role: str, symbol: str) -> Dict[str, Any]:
-        _check_served_role(role)
+        if role != HOLDOUT or self._holdout is None or symbol not in self._holdout["symbols"]:
+            _check_served_role(role)
         self._check_unchanged()
         s = self.ledger["series"].get((role, symbol))
         if s is None:
@@ -656,12 +783,20 @@ class SeriesReader:
         if used != s["segments"] or fp != s["fingerprint"] or len(rows) != s["bars"]:
             raise Refusal("STATE_INTEGRITY", f"{role} {symbol}: the segments read do not match the ledger's series")
         rows.sort(key=lambda r: r["created_at"])
+        purpose = "development and calibration only" if role == EXPLORATION else "warm-up screens and lookbacks only"
+        if role == HOLDOUT:
+            if fp != self._holdout["symbols"][symbol]:
+                raise Refusal("INPUT_MISMATCH", f"{symbol}: the HOLDOUT series changed since the holdout was opened")
+            lo, hi = (date.fromisoformat(self._holdout["window"][k]) for k in ("first", "last"))
+            lo_ms = int(datetime(lo.year, lo.month, lo.day, tzinfo=timezone.utc).timestamp()) * 1000
+            hi_ms = int(datetime(hi.year, hi.month, hi.day, tzinfo=timezone.utc).timestamp()) * 1000
+            rows = [r for r in rows if lo_ms <= r["created_at"] <= hi_ms]       # nothing after the window
+            purpose = f"the single paper-test evaluation of plan {self._holdout['plan_sha256']}"
         data = RD.rows_to_csv(rows)
         self._check_unchanged()
         self.reads += 1
         return {"role": role, "symbol": symbol, "csv": data, "rows": len(rows), "fingerprint": fp,
-                "purpose": "development and calibration only" if role == EXPLORATION else
-                "warm-up screens and lookbacks only"}
+                "purpose": purpose}
 
     def confirm(self) -> None:
         """End of the command's reads: re-verify the whole ledger and the marks, then close the reader."""
@@ -1128,6 +1263,10 @@ def status(state_dir: Optional[str] = None, now: Optional[datetime] = None, full
         nxt.append("pin a CALIBRATED cost calibration before any fresh data")
     if now < FRESH_FROM_DT:
         nxt.append("fresh data is refused until 2027-01-01T00:00Z")
+    ha = led["holdout_access"]
+    if ha is not None:     # reported only once the holdout has been opened (the key is absent before)
+        out["holdout_access"] = {"opened": True, "access_sha256": ha["sha256"], "opened_at": ha["opened_at"],
+                                 "plan_sha256": ha["record"]["plan_sha256"], "mode": ha["record"]["mode"]}
     return {**out, "status": "OK" if led["events"] else "EMPTY", "exit_code": EXIT_OK, "problems": [],
             "notes": led["notes"],
             "calibration": {"pinned": cal is not None, "sha256": cal["sha256"] if cal else None,

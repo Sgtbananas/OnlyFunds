@@ -499,8 +499,10 @@ def test_loading_the_evaluator_pulls_in_no_live_code():
 def test_nothing_outside_the_tests_imports_the_paper_modules():
     # approved (P3 DEV-ESTIMATE): the offline DEV estimate reuses the input contract's rule keys and the evaluator's
     # per-pair cost simulation unchanged
-    allowed = {"paper_contract": {"core/paper_wire.py", "core/paper_verify.py", "core/dev_estimate.py"},
-               "paper_wire": {"core/dev_estimate.py"}, "paper_verify": set()}
+    # approved (P4 ACCESS-PREP): the two-phase paper plan reuses the input contract and the evaluator unchanged
+    allowed = {"paper_contract": {"core/paper_wire.py", "core/paper_verify.py", "core/dev_estimate.py",
+                                  "core/paper_access.py"},
+               "paper_wire": {"core/dev_estimate.py", "core/paper_access.py"}, "paper_verify": set()}
     hits = {k: set() for k in allowed}
     for d, dirs, files in os.walk(APP):
         dirs[:] = [x for x in dirs if x not in ("tests", "state", "logs", "docs", "__pycache__", ".git")]

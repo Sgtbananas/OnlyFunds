@@ -80,8 +80,10 @@ def side_cost(trade: np.ndarray, equity: float, adv: np.ndarray, cols: np.ndarra
 
 
 def simulate(panel: U.Panel, symbols: List[str], start: int, end: int, cfg: Dict[str, Any], ca: Dict[str, Any],
-             mult: float = 1.0) -> Dict[str, Any]:
-    """The harness's arm simulation (same decisions, caps, delisting exits and final close-out) with per-pair costs."""
+             mult: float = 1.0, record_held: bool = False) -> Dict[str, Any]:
+    """The harness's arm simulation (same decisions, caps, delisting exits and final close-out) with per-pair costs.
+    ``record_held`` also returns, per bar, the panel columns held (for the independent-positions diagnostic); the
+    simulation itself is the same either way."""
     members = np.array([panel.symbols.index(s) for s in symbols])
     risk = cfg["risk"]
     m = members.size
@@ -89,7 +91,7 @@ def simulate(panel: U.Panel, symbols: List[str], start: int, end: int, cfg: Dict
     equity = float(risk["starting_capital"])
     keys = ("net", "gross", "cost", "exposure", "positions", "max_cluster", "agg_beta", "turnover")
     rows: Dict[str, list] = {k: [] for k in keys}
-    forced, clips = 0, 0
+    forced, clips, held = 0, 0, []
     clusters = panel.clusters[members]
     for t in range(start, end):
         d = U.decide(panel.upto(t), members, active, cfg)
@@ -121,10 +123,14 @@ def simulate(panel: U.Panel, symbols: List[str], start: int, end: int, cfg: Dict
         rows["max_cluster"].append(max(U.fsum(w[clusters == k]) for k in np.unique(clusters)))
         rows["agg_beta"].append(U.fsum(w * np.maximum(d["beta"], 0.0)))
         rows["turnover"].append(U.fsum(trade))
+        if record_held:
+            held.append([int(c) for c in members[w > 0]])
         equity *= 1.0 + net
         h = drift / max(1.0 + net, 1e-12)
     out = {k: np.array(v, dtype=float) for k, v in rows.items()}
     out.update(forced_exits=forced, participation_clips=clips)
+    if record_held:
+        out["held"] = held
     return out
 
 

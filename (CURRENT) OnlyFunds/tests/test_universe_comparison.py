@@ -685,7 +685,9 @@ def test_nothing_outside_the_tests_imports_the_harness():
                     importers.append(os.path.relpath(path, APP).replace(os.sep, "/"))
     # approved (PAPER-WIRE): the offline paper-test evaluator is the one allowed importer
     # approved (P3 DEV-ESTIMATE): the offline DEV estimate reuses the screen, arm choice and decisions unchanged
-    assert importers in ([], ["core/paper_wire.py"], ["core/dev_estimate.py", "core/paper_wire.py"])
+    # approved (P4 ACCESS-PREP): the two-phase paper plan reuses the screen, arm choice, power and DSR unchanged
+    assert importers in ([], ["core/paper_wire.py"], ["core/dev_estimate.py", "core/paper_wire.py"],
+                         ["core/dev_estimate.py", "core/paper_access.py", "core/paper_wire.py"])
 
 
 def test_live_trading_is_still_locked():

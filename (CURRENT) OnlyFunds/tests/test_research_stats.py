@@ -541,7 +541,10 @@ def test_no_trading_or_live_path_imports_the_library():
     # live and trading paths still may not, and nothing outside the tests imports the evaluator
     # approved (P3 DEV-ESTIMATE): the offline DEV estimate may import the harness too; nothing outside the tests
     # imports it (tests/test_dev_estimate.py), so the library still cannot reach a live path
-    assert importers_of_users in ([], ["core/paper_wire.py"], ["core/dev_estimate.py", "core/paper_wire.py"])
+    # approved (P4 ACCESS-PREP): the two-phase paper plan may import the harness too (for the DSR gate); nothing
+    # outside the tests imports it (tests/test_paper_access.py)
+    assert importers_of_users in ([], ["core/paper_wire.py"], ["core/dev_estimate.py", "core/paper_wire.py"],
+                                  ["core/dev_estimate.py", "core/paper_access.py", "core/paper_wire.py"])
 
 
 def test_the_library_source_imports_nothing_outside_its_allow_list():

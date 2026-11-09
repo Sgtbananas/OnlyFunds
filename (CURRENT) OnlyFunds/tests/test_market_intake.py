@@ -729,10 +729,13 @@ def test_nothing_outside_the_tests_imports_the_intake():
     # approved (PAPER-WIRE): the paper-test input contract reads data through the intake; the evaluator names the
     # intake's source file in its pinned method-source list
     # approved (P3 DEV-ESTIMATE): the offline DEV estimate reads EXPLORATION through the intake's verified reader
+    # approved (P4 ACCESS-PREP): the two-phase paper plan reads WARMUP and, once, HOLDOUT through the intake
     assert hits in ([], ["core/cost_calibration.py"],
                     ["core/cost_calibration.py", "core/paper_contract.py", "core/paper_wire.py"],
                     ["core/cost_calibration.py", "core/dev_estimate.py", "core/paper_contract.py",
-                     "core/paper_wire.py"])
+                     "core/paper_wire.py"],
+                    ["core/cost_calibration.py", "core/dev_estimate.py", "core/paper_access.py",
+                     "core/paper_contract.py", "core/paper_wire.py"])
 
 
 def test_live_trading_is_still_locked():
