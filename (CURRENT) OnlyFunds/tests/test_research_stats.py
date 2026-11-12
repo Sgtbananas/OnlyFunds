@@ -536,7 +536,11 @@ def test_no_trading_or_live_path_imports_the_library():
     # import the RL4a module itself (so the library cannot reach a live path through it).
     # Offline comparison harness (additive): the synthetic universe-comparison module is the second allowed user,
     # under the same rule: nothing outside the tests may import it.
-    assert users in ([], ["core/research_training.py"], ["core/research_training.py", "core/universe_comparison.py"])
+    # X1 exploration research (owner-approved 2026-11-10; offline research on pre-2025 data): research/auto_explore.py
+    # is the third allowed user, under the same rule: nothing outside the tests may import it
+    # (tests/test_auto_explore.py checks that).
+    assert users in ([], ["core/research_training.py"], ["core/research_training.py", "core/universe_comparison.py"],
+                     ["core/research_training.py", "core/universe_comparison.py", "research/auto_explore.py"])
     # approved (PAPER-WIRE): the offline paper-test evaluator is the one module allowed to import the harness; the
     # live and trading paths still may not, and nothing outside the tests imports the evaluator
     # approved (P3 DEV-ESTIMATE): the offline DEV estimate may import the harness too; nothing outside the tests
