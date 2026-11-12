@@ -7,6 +7,8 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
+import sys
 
 import numpy as np
 import pandas as pd
@@ -23,6 +25,7 @@ def _load(name, rel):
 
 
 AE = _load("auto_explore_under_test", "research/auto_explore.py")
+import experiment_registry as XR  # noqa: E402  (the same module object auto_explore accepts permits from)
 
 MAIN = ["BTCUSDT", "AAAUSDT", "BBBUSDT", "CCCUSDT"]
 HOLD = ["DDDUSDT", "EEEUSDT"]
@@ -87,6 +90,34 @@ def copy_of(cycle, tmp_path):
     shutil.copytree(cycle["state"], str(tmp_path / "state"))
     shutil.copytree(cycle["data"], str(tmp_path / "data"))
     return str(tmp_path / "state"), str(tmp_path / "data")
+
+
+def xr_manifest(spec, protocol_id):
+    return {"schema": XR.SCHEMA, "kind": "experiment", "hypothesis": "synthetic test trial",
+            "experiment_kind": "specialist", "family": spec["family"], "params": spec["params"],
+            "universe": "fixture", "code_hashes": {"research/auto_explore.py": "under test"},
+            "data_fingerprints": {"panel": "synthetic fixture"}, "feature_version": "auto_explore v1",
+            "data_role": XR.SYNTHETIC, "data_window": {"from": "2019-01-01", "to": "2024-12-31"},
+            "selection_rule": "none (a test)", "costs": {"frozen": True}, "protocol_id": protocol_id,
+            "evidence_class": XR.EXPLORATORY}
+
+
+XR_PROTOCOL = {"schema": XR.SCHEMA, "kind": "protocol", "name": "fixture", "gates": {"none": True},
+               "statistical_procedure": "none (a test)", "multiplicity": "none", "effective_trials_method": None,
+               "costs": {"frozen": True}, "validation_windows": [], "approved_by": "test",
+               "approval_ref": "tests/test_auto_explore.py"}
+
+
+def xr_permits(root, specs):
+    """Unified-registry permits for synthetic test specs: each is registered first, as every evaluation must be."""
+    reg = XR.Registry(str(root))
+    reg.init()
+    pid = reg.view().protocol_heads.get("fixture") or reg.register_protocol(XR_PROTOCOL)["protocol_id"]
+    out = {}
+    for spec in specs:
+        e = reg.register_experiment(xr_manifest(spec, pid))
+        out[spec["spec_hash"]] = reg.issue_permit(e["exp_id"])
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ data boundary
@@ -302,7 +333,8 @@ def test_the_module_imports_nothing_that_trades_connects_or_holds_credentials():
         elif isinstance(node, ast.ImportFrom):
             mods.add(node.module or "")
     allowed = {"__future__", "argparse", "hashlib", "json", "math", "os", "sys", "numpy", "pandas", "portfolio",
-               "core.research_engine.jobs", "core.risk_manager", "core.stats", "torch", "xgboost"}
+               "core.research_engine.jobs", "core.risk_manager", "core.stats", "torch", "xgboost",
+               "experiment_registry"}
     assert mods <= allowed, mods - allowed
     for word in ("requests", "urllib", "socket", "ccxt", "trade_execution", "paper_trader", "api_key", "secret",
                  "market_intake", "paper_access", "hypotheses.py"):
@@ -609,7 +641,7 @@ def test_the_leading_trials_get_a_stress_cost_run_that_is_reported_but_never_gat
     monkeypatch.setattr(AE, "STRESS_COSTS", {"fee_per_side": co["fee_per_side"], "slippage": co["slippage"],
                                              "stop_slippage": co["stop_slippage"]})
     for tid, t in ex.trials().items():
-        s = ev.stress(t["spec"])
+        s = ev.stress(t["spec"], ex.permit(tid))
         assert s["return_pct"] == t["main"]["return_pct"] and s["trades"] == t["main"]["trades"]
         assert s["dev_sharpe_annual"] == t["main"]["dev"]["sharpe_annual"]
 
@@ -652,7 +684,8 @@ def test_the_fast_engine_is_bit_identical_to_the_frozen_portfolio_book(tmp_path)
                 assert a.halted_on == b.halted_on and a.equity.index.equals(b.equity.index)
                 halted += a.halted_on is not None
                 trades += len(a.trades)
-        assert fresh.canonical(fast.run(spec)) == fresh.canonical(ref.run(spec)), fam
+        p = xr_permits(tmp_path / "xr", [spec])[spec["spec_hash"]]
+        assert fresh.canonical(fast.run(spec, p)) == fresh.canonical(ref.run(spec, p)), fam
     assert halted > 0 and trades > 500                          # the comparison covered halts and many trades
     assert len(fast._prepared) == 2                             # prepared once per set of coins, then reused
     with pytest.raises(fresh.ExploreError, match="engine"):
@@ -775,9 +808,10 @@ def test_on_four_hour_bars_the_book_is_the_frozen_book_apart_from_the_daily_loss
     ref = fresh.Evaluator(panel, MAIN, HOLD, "cpu", engine="reference", panel4=panel4)
     spec = fresh.make_spec("range_4h", (30, 15, 0, 100, 4))     # no frozen 4-hour book: the reference engine runs
     ev.rk = ref.rk                                              # these trials with the same fast engine
-    assert fresh.canonical(ref.run(spec)) == fresh.canonical(ev.run(spec))
+    p = xr_permits(tmp_path / "xr", [spec])[spec["spec_hash"]]
+    assert fresh.canonical(ref.run(spec, p)) == fresh.canonical(ev.run(spec, p))
     with pytest.raises(fresh.ExploreError, match="4-hour panel"):
-        fresh.Evaluator(panel, MAIN, HOLD, "cpu").run(spec)
+        fresh.Evaluator(panel, MAIN, HOLD, "cpu").run(spec, p)
 
 
 def test_a_daily_loss_is_measured_from_the_previous_utc_day_and_blocks_entries_until_the_day_is_over():
@@ -1017,23 +1051,26 @@ def test_exit_rule_trials_are_their_parent_rule_plus_one_exit(tmp_path):
     panel, _ = fresh.load_panel(make_data(str(tmp_path / "d")), MAIN + HOLD)
     ev = fresh.Evaluator(panel, MAIN, HOLD, "cpu")
     ref = fresh.Evaluator(panel, MAIN, HOLD, "cpu", engine="reference")
+
+    def go(e, spec):                                            # every evaluation needs a registered trial
+        return e.run(spec, xr_permits(tmp_path / "xr", [spec])[spec["spec_hash"]])
     for child, parent, far in (("rs_exits", ("relstrength", (28, 2, 0)), (28, 2, 0)),
                                ("regime_exits", ("regime_switch", (28, 2, 5, 30, 10)), (28, 2, 5, 30, 10))):
-        base = ev.run(fresh.make_spec(*parent))
+        base = go(ev, fresh.make_spec(*parent))
         assert base["main"]["trades"] > 30 and "exit_reasons" not in base["main"]
         for extra in ((100000, 0), (0, 100000)):                # an exit that can never be reached: the parent,
-            same = ev.run(fresh.make_spec(child, far + extra))  # and through the frozen book as well
+            same = go(ev, fresh.make_spec(child, far + extra))  # and through the frozen book as well
             reasons = same["main"].pop("exit_reasons")
             assert fresh.canonical(same) == fresh.canonical(base)
-            assert fresh.canonical(base) == fresh.canonical(ref.run(fresh.make_spec(*parent)))
+            assert fresh.canonical(base) == fresh.canonical(go(ref, fresh.make_spec(*parent)))
             assert set(reasons) <= {"stop_loss", "signal_exit", "end_of_period"}
             assert sum(reasons.values()) == base["main"]["trades"]
-        trail = ev.run(fresh.make_spec(child, far + (10, 0)))
-        take = ev.run(fresh.make_spec(child, far + (0, 10)))
+        trail = go(ev, fresh.make_spec(child, far + (10, 0)))
+        take = go(ev, fresh.make_spec(child, far + (0, 10)))
         assert trail["main"]["exit_reasons"]["trailing_stop"] > 5 and "take_profit" not in trail["main"]["exit_reasons"]
         assert take["main"]["exit_reasons"]["take_profit"] > 5 and "trailing_stop" not in take["main"]["exit_reasons"]
         assert trail["returns"] != base["returns"] and take["returns"] != base["returns"]
-        again = ref.run(fresh.make_spec(child, far + (10, 0)))  # the frozen book has no such exit: the fast engine
+        again = go(ref, fresh.make_spec(child, far + (10, 0)))  # the frozen book has no such exit: the fast engine
         assert fresh.canonical(again) == fresh.canonical(trail)  # runs these whatever engine was asked for
 
 
@@ -1058,3 +1095,135 @@ def test_exit_rule_trials_are_registered_counted_and_verified(tmp_path, monkeypa
     stored["main"]["exit_reasons"]["take_profit"] = 999          # a changed stored result is caught
     json.dump(stored, open(path, "w", encoding="utf-8"))
     assert not explorer(state, data).verify()["ok"]
+
+
+# ---------------------------------------------------------------------------------------------- I1: permits
+def test_evaluation_without_a_permit_for_a_registered_trial_is_refused(tmp_path, cycle):
+    state, data = copy_of(cycle, tmp_path)
+    ex = explorer(state, data)
+    panel, _ = AE.load_panel(data, MAIN + HOLD)
+    ev = AE.Evaluator(panel, MAIN, HOLD, "cpu")
+    unregistered = AE.make_spec("breakout", (37, 11, 0))
+    for bad in (None, object(), "EXP-000001", {"trial_id": "EXP-000001"}):
+        with pytest.raises(AE.ExploreError, match="unregistered evaluation refused"):
+            ev.run(unregistered, bad)
+        with pytest.raises(AE.ExploreError, match="unregistered evaluation refused"):
+            ev.stress(unregistered, bad)
+    trials = ex.trials()
+    tid = sorted(trials)[0]
+    spec = trials[tid]["spec"]
+    permit = ex.permit(tid)
+    assert AE.canonical(ev.run(spec, permit)["main"]) == AE.canonical(trials[tid]["main"])   # results unchanged
+    with pytest.raises(AE.ExploreError, match="not registered with this spec"):
+        ev.run(unregistered, permit)                            # a valid permit does not cover another spec
+    with pytest.raises(AE.ExploreError, match="not a registered trial"):
+        ex.permit("EXP-999999")
+    with pytest.raises(AE.ExploreError, match="not a registered trial"):
+        ev.run(spec, AE.LegacyPermit(permit.register_path, "EXP-999999", permit.line_digest))
+    with pytest.raises(AE.ExploreError, match="not registered with this spec"):
+        ev.run(spec, AE.LegacyPermit(permit.register_path, tid, "0" * 64))
+    reg = os.path.join(state, "register.jsonl")                 # a rewritten register voids every permit
+    lines = open(reg, encoding="utf-8").read().split("\n")
+    lines[0] = lines[0].replace('"trial_id"', '"trial_id" ', 1)
+    open(reg, "w", encoding="utf-8", newline="\n").write("\n".join(lines))
+    with pytest.raises(AE.ExploreError, match="permit refused"):
+        ev.run(spec, permit)
+    # unified-registry permits: evaluate only while there is no outcome, recompute only a completed result
+    xr = tmp_path / "xr"
+    p = xr_permits(xr, [unregistered])[unregistered["spec_hash"]]
+    out = ev.run(unregistered, p)
+    with pytest.raises(AE.ExploreError, match="another candidate"):
+        ev.run(AE.make_spec("breakout", (38, 11, 0)), p)
+    XR.Registry(str(xr)).record_outcome(p.exp_id, "completed", {"return_pct": out["main"]["return_pct"]})
+    with pytest.raises(AE.ExploreError, match="already has an outcome"):
+        ev.run(unregistered, p)
+    again = XR.Registry(str(xr)).issue_permit(p.exp_id, "recompute")
+    assert AE.canonical(ev.run(unregistered, again)) == AE.canonical(out)
+
+
+# ---------------------------------------------------------------------------------------------- I1: the nightly cycle
+CYCLE_CODE = r"""
+import json, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import auto_explore as AE
+fam = json.loads(sys.argv[2])
+AE.FAMILIES = {k: (tuple(v[0]), [tuple(x) for x in v[1]], v[2]) for k, v in fam.items()}
+ex = AE.Explorer(sys.argv[3], sys.argv[4], main=json.loads(sys.argv[5]), holdout=json.loads(sys.argv[6]), device="cpu")
+doc = ex.run_cycle(sys.argv[7], random_trials=int(sys.argv[8]))
+print(json.dumps({"trials_total": doc["trials_total"]}))
+"""
+
+
+def _cycle_process(state, data, key, random_trials):
+    return subprocess.Popen([sys.executable, "-B", "-c", CYCLE_CODE, os.path.join(ROOT, "research"), json.dumps(SMALL),
+                             state, data, json.dumps(MAIN), json.dumps(HOLD), key, str(random_trials)],
+                            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def _sync(root, sources_file):
+    return subprocess.run([sys.executable, "-B", os.path.join(ROOT, "research", "experiment_registry.py"), "--root",
+                           root, "sync-legacy", "--sources-file", sources_file], cwd=ROOT, capture_output=True,
+                          text=True, timeout=300)
+
+
+def test_the_nightly_cycle_keeps_working_beside_the_unified_registry(tmp_path, monkeypatch, small_families):
+    data, state, root = make_data(str(tmp_path / "data")), str(tmp_path / "state"), str(tmp_path / "registry")
+    sources = [{"name": "nightly", "kind": "auto_explore_register", "path": os.path.join(state, "register.jsonl"),
+                "universe": "fixture"}]
+    sources_file = str(tmp_path / "sources.json")
+    json.dump(sources, open(sources_file, "w", encoding="utf-8"))
+    reg = XR.Registry(root)
+    reg.init()
+    # 1. a cycle runs in its own process (as the scheduled task's child does) while syncs run in other processes
+    proc = _cycle_process(state, data, "night-1", 3)
+    syncs = []
+    while proc.poll() is None:
+        if os.path.exists(os.path.join(state, "register.jsonl")):
+            syncs.append(_sync(root, sources_file))
+    out, err = proc.communicate()
+    assert proc.returncode == 0, err
+    assert syncs and all(r.returncode == 0 for r in syncs), [r.stdout for r in syncs if r.returncode]
+    total = json.loads(out.strip().splitlines()[-1])["trials_total"]
+    # 2. until the last lines are imported, selection is refused; then every trial is there exactly once
+    if reg.unsynced(reg.view(), sources):
+        with pytest.raises(XR.SelectionRefused, match="not fully synchronised"):
+            reg.selection_population(sources)
+    assert _sync(root, sources_file).returncode == 0
+    sel = reg.selection_population(sources)
+    assert len(sel["eligible"]) == total and reg.population()["registered_experiments"] == total
+    assert reg.verify()["ok"]
+    before = open(os.path.join(state, "register.jsonl"), "rb").read()
+    assert _sync(root, sources_file).returncode == 0            # a repeat imports nothing and changes nothing
+    assert reg.population()["registered_experiments"] == total
+    assert open(os.path.join(state, "register.jsonl"), "rb").read() == before
+    # 3. the explorer still verifies every trial with its own permits
+    v = explorer(state, data).verify()
+    assert v["ok"] and v["recomputed"] == total
+    # 4. an interrupted cycle: registered trials without results stay pending, and selection waits for them
+    calls = {"n": 0}
+    real_run = AE.Evaluator.run
+
+    def crash_after_one(self, spec, permit=None):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise RuntimeError("simulated crash")
+        return real_run(self, spec, permit)
+    monkeypatch.setattr(AE.Evaluator, "run", crash_after_one)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        explorer(state, data).run_cycle("night-2", random_trials=3)
+    monkeypatch.setattr(AE.Evaluator, "run", real_run)
+    assert reg.unsynced(reg.view(), sources)
+    with pytest.raises(XR.SelectionRefused, match="not fully synchronised"):
+        reg.selection_population(sources)
+    assert _sync(root, sources_file).returncode == 0
+    with pytest.raises(XR.SelectionRefused, match="no outcome yet"):
+        reg.selection_population(sources)
+    explorer(state, data).run_cycle("night-2", random_trials=3)      # the next run resumes the unfinished trials
+    assert _sync(root, sources_file).returncode == 0
+    sel = reg.selection_population(sources)
+    assert len(sel["eligible"]) == len(explorer(state, data).trials())
+    assert reg.verify()["ok"] and explorer(state, data).verify()["ok"]
+    # 5. the scheduled wrapper is untouched by I1: it still only starts auto_explore's own commands
+    task_src = open(os.path.join(ROOT, "research", "auto_explore_task.py"), encoding="utf-8").read()
+    assert "experiment_registry" not in task_src and "run-cycle" in task_src and "verify" in task_src

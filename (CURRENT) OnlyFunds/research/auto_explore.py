@@ -59,6 +59,12 @@ so they always use the fast engine; the tests tie it to the frozen book on 4-hou
 out of reach, and test the day rule separately. A 4-hour trial is scored like any other, on its daily returns
 (equity at the last bar of each UTC day), and counts in the same register and the same correction.
 
+**Registration permits (I1).** ``Evaluator.run`` and ``Evaluator.stress`` refuse to evaluate anything without a
+permit for a registered trial: a ``LegacyPermit`` that the explorer issues only for a trial already in its own
+hash-chained register (checked against the register on disk at every call), or a permit of the unified registry
+(``research/experiment_registry.py``). The nightly cycle is unchanged: it registers every spec before running it, so
+it permits its own trials. The unified registry imports these registers read-only with its ``sync-legacy`` command.
+
 **Exit-rule families (``EXIT_FAMILIES``).** ``rs_exits`` and ``regime_exits`` are ``relstrength`` and
 ``regime_switch`` with one more way out of a trade. ``trail10``: a trailing stop ``trail10 / 10`` ATRs under the
 highest close since entry; it is raised at a close, in force from the next bar, never lowered and never below the
@@ -97,6 +103,7 @@ from core.stats import DegenerateInput, StatsInputError  # noqa: E402
 from core.stats import bootstrap as BS  # noqa: E402
 from core.stats import dsr as DSR  # noqa: E402
 from core.stats import multiple as MT  # noqa: E402
+import experiment_registry as XR  # noqa: E402  (the unified registry: its permits are accepted, nothing else)
 
 SCHEMA = "of2.auto_explore.v1"
 EXPLORATION_END = "2024-12-31"          # = core.research_engine.datasets.EXPLORATION_END (a test checks it)
@@ -644,6 +651,49 @@ class Register:
         return entry
 
 
+class LegacyPermit:
+    """Permission to evaluate one trial of an explorer's own register. Issued only for a trial already registered;
+    ``check`` re-reads the register (chain verified) and refuses unless the trial's line is still exactly the one the
+    permit names and the spec evaluated is that trial's spec."""
+    __slots__ = ("register_path", "trial_id", "line_digest")
+
+    def __init__(self, register_path, trial_id, line_digest):
+        self.register_path, self.trial_id, self.line_digest = register_path, trial_id, line_digest
+
+    def check(self, spec):
+        reg = Register(os.path.dirname(self.register_path))
+        prev = GENESIS
+        for line in reg.lines():
+            e = json.loads(line)
+            if e.get("prev_sha256") != prev:
+                raise ExploreError("permit refused: the register's chain is broken")
+            prev = digest_line(line)
+            if e.get("kind") == "trial" and e.get("trial_id") == self.trial_id:
+                spec_hash = sha256_bytes(canonical({"family": spec["family"], "params": spec["params"]}).encode())
+                if prev != self.line_digest or e.get("spec_hash") != spec_hash:
+                    raise ExploreError(f"permit refused: {self.trial_id} is not registered with this spec")
+                return e
+        raise ExploreError(f"permit refused: {self.trial_id} is not a registered trial")
+
+
+def require_permit(permit, spec):
+    """Unregistered evaluation is refused (I1). See LegacyPermit and experiment_registry.Permit."""
+    if isinstance(permit, LegacyPermit):
+        permit.check(spec)
+        return
+    if isinstance(permit, XR.Permit):
+        try:
+            XR.Registry(permit.root).check_permit(permit, candidate_key(spec))
+        except XR.RegistryError as e:
+            raise ExploreError(f"permit refused: {e}")
+        return
+    raise ExploreError("unregistered evaluation refused: a permit for a registered trial is required")
+
+
+def candidate_key(spec):
+    return sha256_bytes(canonical({"family": spec["family"], "params": spec["params"]}).encode())
+
+
 # ---------------------------------------------------------------------------------------------- evaluation
 def frozen_rules():
     with open(os.path.join(ROOT, "research", "shadow", "FROZEN.json"), encoding="utf-8") as f:
@@ -980,9 +1030,10 @@ class Evaluator:
             ent = {s: e & self.member[s] for s, e in ent.items()}
         return ent, ex
 
-    def stress(self, spec):
+    def stress(self, spec, permit=None):
         """The main book without the halt at the stress costs (about double). Reported for the leading trials,
         never gating: one flat cost for every coin flatters thinly traded ones, and this shows what is left."""
+        require_permit(permit, spec)
         ent, ex = self.signals(spec)
         s = STRESS_COSTS
         res, ret, tr = self._book(self.main, ent, ex, halt=False, **self._bars(spec),
@@ -994,7 +1045,8 @@ class Evaluator:
                        "dev_return_pct": dev["return_pct"], "val_return_pct": val["return_pct"],
                        "trades": int(len(tr))})
 
-    def run(self, spec):
+    def run(self, spec, permit=None):
+        require_permit(permit, spec)
         ent, ex = self.signals(spec)
         bars = self._bars(spec)
         res, ret, tr = self._book(self.main, ent, ex, halt=False, **bars)
@@ -1155,6 +1207,18 @@ class Explorer:
         return Evaluator(panel, self.main, self.holdout, self.device, self.membership, engine or self.engine,
                          panel4=lambda: self._four_hour()[0])
 
+    def permit(self, trial_id):
+        """A LegacyPermit for a trial already in this explorer's register (refused for anything else)."""
+        prev = GENESIS
+        for line in self.register.lines():
+            e = json.loads(line)
+            if e.get("prev_sha256") != prev:
+                raise ExploreError("register.jsonl: chain broken")
+            prev = digest_line(line)
+            if e.get("kind") == "trial" and e.get("trial_id") == trial_id:
+                return LegacyPermit(self.register.path, trial_id, prev)
+        raise ExploreError(f"{trial_id} is not a registered trial: unregistered evaluation is refused")
+
     def _trial_path(self, tid):
         return os.path.join(self.root, "trials", f"{tid}.json")
 
@@ -1195,7 +1259,7 @@ class Explorer:
             for e in [x for x in entries if x["kind"] == "trial"]:
                 path = self._trial_path(e["trial_id"])
                 if not os.path.exists(path):
-                    payload = self._payload(e, ev.run(e), info, proto_sha)
+                    payload = self._payload(e, ev.run(e, self.permit(e["trial_id"])), info, proto_sha)
                     write_once_bytes(path, (canonical(payload) + "\n").encode("utf-8"))
                     ran += 1
                 if e["trial_id"] not in done:
@@ -1276,7 +1340,7 @@ class Explorer:
             stress = {"costs": STRESS_COSTS, "used_for_gates": False,
                       "meaning": "the main book without the halt at about double the costs, for the leading "
                                  "trials by DEV Sharpe and every DEV-gate passer",
-                      "results": {t: ev.stress(trials[t]["spec"]) for t in lead}}
+                      "results": {t: ev.stress(trials[t]["spec"], self.permit(t)) for t in lead}}
         return _clean({"schema": SCHEMA, "label": LABEL, "research_only": True, "cycle": cycle_key,
                        "registered_this_cycle": registered_now, "ran_this_cycle": ran_now,
                        **({"stress_test": stress} if stress is not None else {}),
@@ -1334,13 +1398,18 @@ class Explorer:
             if e["family"] == "gbm" and stored[tid]["device"] != self.device:
                 unverifiable.append(tid)
                 continue
-            again = self._payload(e, ev.run(e), info, proto_sha)
+            try:
+                permit = self.permit(tid)
+            except ExploreError as err:
+                problems.append(f"{tid}: {err}")
+                continue
+            again = self._payload(e, ev.run(e, permit), info, proto_sha)
             if canonical(again) != canonical(stored[tid]):
                 problems.append(f"{tid}: recomputed result differs from the stored result")
             if self.engine == "fast" and k % REFERENCE_CHECK_EVERY == 0 and tid not in four and tid not in own_exit:
                 # a sample through the frozen book too (it has no 4-hour bars and no added exits)
                 ref_checked += 1
-                if canonical(self._payload(e, ref.run(e), info, proto_sha)) != canonical(again):
+                if canonical(self._payload(e, ref.run(e, permit), info, proto_sha)) != canonical(again):
                     problems.append(f"{tid}: the fast engine and the frozen portfolio book disagree")
         latest = os.path.join(self.root, "reports", "LATEST.json")
         if os.path.exists(latest) and not problems:
