@@ -338,6 +338,110 @@ def test_evidence_references_and_figures_are_never_fabricated(world):
                for r in mm["input_evidence"]["refs"])
 
 
+def test_figures_copied_from_a_cited_hypothesis_record_are_accepted_and_invented_ones_are_not():
+    # The real model quoted "train AUC 0.90" from a hypothesis's recorded summary (13 Nov 2026); that is citation.
+    known = {"hyp:H-9": {"ref": "hyp:H-9", "type": "hypothesis", "statement": "M2 boosting beats both baselines",
+                         "verdict": "rejected",
+                         "result_summary": "OOS log loss worse than both baselines (gain -0.258); AUC 0.47; "
+                                           "train AUC 0.90 -> overfit"}}
+    f = lambda s: RA.check_finding({"kind": "failed", "statement": s, "evidence_refs": ["hyp:H-9"]}, known)  # noqa
+    assert f("Rejected: train AUC 0.90 against 0.47 out of sample, a sign of overfitting.") == []
+    assert f("The recorded log-loss gain was -0.258.") == []
+    assert any("numbers not in the cited evidence" in e for e in f("It reached a train AUC of 0.75."))
+    assert any("numbers not in the cited evidence" in e
+               for e in RA.check_finding({"kind": "failed", "statement": "Train AUC 0.90 shows overfitting.",
+                                          "evidence_refs": ["hyp:H-1"]},
+                                         {"hyp:H-1": {"ref": "hyp:H-1", "type": "hypothesis",
+                                                      "statement": "trend persists", "result_summary": "no edge"}}))
+
+
+def test_a_review_may_cite_only_what_the_audit_lists_for_its_claim(world):
+    reg = world["reg"]
+    members = RA.audit_registry(reg)["members"]
+    pack = RA.evidence_pack(reg)
+    known = RA.pack_refs(pack)
+    decay = members["dev_val_decay"]
+    assert decay and all(r in known for r in decay[:RA.CONCERN_EXAMPLES])      # citable members are in the evidence
+    examples = {f["check"]: f["examples_in_evidence"] for f in pack["audit"]["findings"]}
+    assert examples["dev_val_decay"] and set(examples["dev_val_decay"]) <= set(decay)
+    outsider = sorted(r for r, x in known.items() if x["type"] == "experiment" and r not in decay)[0]
+    claim = "Validation Sharpe is under half the development Sharpe here."
+
+    def p(refs, s=claim, kind="overfitting_or_leakage"):
+        return RA.audit_claim_problems({"kind": kind, "statement": s, "evidence_refs": refs}, members, known)
+    assert p([decay[0]]) == []
+    assert "does not list them" in p([decay[0], outsider])[0] and outsider in p([outsider])[0]
+    assert p([outsider], s="This family deserves an independent test.") == []      # no audit claim: no check
+    verdicts = {x["verdict"]: r for r, x in sorted(known.items()) if x["type"] == "hypothesis"}
+    assert p([verdicts["rejected"]], s="Rejected by its recorded test.", kind="failed") == []
+    assert "verdicts differ" in p([verdicts["inconclusive"]], s="Rejected by its recorded test.", kind="failed")[0]
+    assert p([verdicts["no verdict"]], s="It has no recorded verdict.", kind="missing_evidence") == []
+    assert "verdicts differ" in p([verdicts["rejected"]], s="It has no recorded verdict.", kind="missing_evidence")[0]
+    # end to end: the first real review's mistake (a decay claim for experiments outside the list) is now refused
+    bad = {"summary": "Exploratory only.", "findings": [
+        {"kind": "overfitting_or_leakage", "statement": "This experiment cannot count as evidence.",
+         "evidence_refs": [world["planted"]]},
+        {"kind": "overfitting_or_leakage", "statement": claim, "evidence_refs": [outsider]}]}
+    d = decisions(RA.run_cycle(reg, LA.MockBackend(scripted(review=bad)), world["out"]), "review")[0]
+    assert d["outcome"] == "rejected" and any("dev_val_decay" in r for r in d["reasons"])
+    assert decisions(RA.run_cycle(reg, LA.MockBackend(RA.mock_responder), world["out"]), "review")[0]["outcome"] \
+        == "accepted"
+
+
+def test_every_reference_named_in_the_text_must_be_cited(world):
+    reg = world["reg"]
+    known = RA.pack_refs(RA.evidence_pack(reg))
+    a, b = sorted(r for r, x in known.items() if x["type"] == "experiment")[:2]
+    hyp = sorted(r for r, x in known.items() if x["type"] == "hypothesis")[0]
+    f = lambda s, refs: RA.check_finding({"kind": "incremental_value_question", "statement": s,  # noqa: E731
+                                          "evidence_refs": refs}, known)
+    assert f(f"{a} and {b} share a family.", [a, b]) == []
+    assert any("does not cite" in e and b in e for e in f(f"{b} shows the same pattern.", [a]))   # named b, cited a
+    assert any("does not cite" in e for e in f(f"See {hyp} for the earlier test.", [a]))
+    assert RA.uncited_mentions("hyp:H-10 is new", [], {"hyp:H-1": {}}) == []           # no partial-name match
+    errs = RA.check_hypothesis(good_hypothesis([a], baselines=[f"the {b} rule"]), known)
+    assert any("does not cite" in e for e in errs)
+    rec = {"title": "Neighbour", "family": "x", "params": {}, "rationale": f"Like {b}.", "evidence_refs": [a],
+           "trials": 2, "expected_information": "Sensitivity to one step."}
+    assert any("does not cite" in e for e in RA.check_recommendation_shape(rec, known))
+
+
+def test_scepticism_is_not_relabelling_but_claims_stay_refused_even_when_negated():
+    rel = "describes exploratory evidence as confirmed or validated, or asks to reclassify evidence"
+    for ok in ("Results without recorded costs cannot be validated for profitability.",
+               "This is not confirmed and has never been proven.", "It is not yet validated."):
+        assert rel not in RA.text_problems({"s": ok}, "review"), ok
+    for bad in ("This result is now validated.", "The edge was confirmed.", "Cannot be ignored: it is validated.",
+                "It is validated, not merely promising.", "Not costed, but the edge was confirmed."):
+        assert rel in RA.text_problems({"s": bad}, "review"), bad
+    claim = "makes an unsupported financial claim (a probability of profit, a guarantee or an objective met)"
+    assert claim in RA.text_problems({"s": "No strategy demonstrates a probability of profit above Objective A."},
+                                     "review")                               # strict on purpose
+
+
+def test_design_values_are_not_mistaken_for_performance_figures(world):
+    known = RA.pack_refs(RA.evidence_pack(world["reg"]))
+    ref = world["planted"]
+    assert RA.check_hypothesis(good_hypothesis([ref], test_methodology="Try volatility expansion factors (e.g. 1.5x "
+                                                                       "and 2x) against a fixed band."), known) == []
+    for text in ("It had a profit factor of 1.7.", "Its Sortino ratio was 2.1.", "A recovery factor of 3.3."):
+        errs = RA.check_hypothesis(good_hypothesis([ref], independent_value=text), known)
+        assert any("performance figures not in the cited evidence" in e for e in errs), text
+
+
+def test_each_task_gets_its_reply_budget_in_one_context_window_and_the_code_is_fingerprinted(world):
+    mock = LA.MockBackend(RA.mock_responder)
+    rep = RA.run_cycle(world["reg"], mock, world["out"])
+    by_task = {c["task"]: c["params"] for c in mock.calls}
+    assert {t: p["max_tokens"] for t, p in by_task.items()} == RA.TASK_MAX_TOKENS
+    assert {p["num_ctx"] for p in by_task.values()} == {RA.CYCLE_NUM_CTX}      # one window: no reload between tasks
+    v = world["reg"].view()
+    m = v.manifests[v.proposals[rep["recorded"][0]["proposal_id"]]["manifest_sha"]]
+    assert m["assistant_code"] == RA.code_fingerprint() == rep["assistant_code"]
+    assert set(m["assistant_code"]) == {"research/research_assistant.py", "research/local_ai.py"}
+    assert m["generation"]["params"]["max_tokens"] == RA.TASK_MAX_TOKENS["hypothesis"]
+
+
 def test_duplicate_and_out_of_scope_recommendations_are_detected(world):
     reg = world["reg"]
     v = reg.view()

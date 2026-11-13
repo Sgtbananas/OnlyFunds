@@ -21,12 +21,17 @@ OK = json.dumps({"answer": "ok"})
 
 
 class FakeOllama:
-    """Just enough of the Ollama HTTP API, on a free loopback port."""
+    """Just enough of the Ollama HTTP API, on a free loopback port. Like the real runtime (0.40.16), ``/api/ps`` reports
+    no VRAM for a model loaded with ``num_gpu: 0`` and the context the last request asked for."""
 
-    def __init__(self, responder=None, oom_on_gpu=False, delay=0.0, models=(MODEL,)):
+    def __init__(self, responder=None, oom_on_gpu=False, delay=0.0, models=(MODEL,), digest="d" * 64,
+                 size=4_000_000_000, extra_tag=None, extra_show=None, prompt_tokens=50, done_reason="stop",
+                 vram_fraction=1.0):
         self.responder = responder or (lambda body: OK)
         self.oom_on_gpu, self.delay, self.models = oom_on_gpu, delay, list(models)
-        self.requests, self.loaded = [], set()
+        self.digest, self.size, self.extra_tag, self.extra_show = digest, size, extra_tag or {}, extra_show or {}
+        self.prompt_tokens, self.done_reason, self.vram_fraction = prompt_tokens, done_reason, vram_fraction
+        self.requests, self.loaded, self.placed = [], set(), {}
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -46,14 +51,18 @@ class FakeOllama:
                 if self.path == "/api/version":
                     return self._send(200, {"version": "0.12.0-fake"})
                 if self.path == "/api/tags":
-                    return self._send(200, {"models": [{"name": m, "model": m, "digest": "d" * 64,
-                                                        "size": 4_000_000_000,
+                    return self._send(200, {"models": [{"name": m, "model": m, "digest": fake.digest,
+                                                        "size": fake.size, **fake.extra_tag,
                                                         "details": {"family": "qwen35", "parameter_size": "4.2B",
                                                                     "quantization_level": "Q4_K_M", "format": "gguf"}}
                                                        for m in fake.models]})
                 if self.path == "/api/ps":
-                    return self._send(200, {"models": [{"name": m, "size": 4_400_000_000, "size_vram": 4_400_000_000}
-                                                       for m in sorted(fake.loaded)]})
+                    rows = []
+                    for m in sorted(fake.loaded):
+                        on_gpu, ctx = fake.placed.get(m, (True, None))
+                        rows.append({"name": m, "size": 4_400_000_000, "context_length": ctx,
+                                     "size_vram": int(4_400_000_000 * fake.vram_fraction) if on_gpu else 0})
+                    return self._send(200, {"models": rows})
                 return self._send(404, {"error": "not found"})
 
             def do_POST(self):
@@ -62,7 +71,11 @@ class FakeOllama:
                 if self.path == "/api/show":
                     return self._send(200, {"details": {"family": "qwen35", "parameter_size": "4.2B",
                                                         "quantization_level": "Q4_K_M", "format": "gguf"},
-                                            "license": "Apache License\nVersion 2.0, January 2004"})
+                                            "license": "Apache License\nVersion 2.0, January 2004",
+                                            "model_info": {"general.architecture": "qwen35",
+                                                           "qwen35.context_length": 262144},
+                                            "capabilities": ["completion", "thinking"],
+                                            "parameters": "presence_penalty 1.5\ntemperature 1", **fake.extra_show})
                 if self.path == "/api/generate":
                     if body.get("keep_alive") == 0:
                         fake.loaded.discard(body["model"])
@@ -73,10 +86,13 @@ class FakeOllama:
                     if fake.oom_on_gpu and body.get("options", {}).get("num_gpu") != 0:
                         return self._send(500, {"error": "CUDA error: out of memory"})
                     fake.loaded.add(body["model"])
+                    opts = body.get("options", {})
+                    fake.placed[body["model"]] = (opts.get("num_gpu") != 0, opts.get("num_ctx"))
                     return self._send(200, {"message": {"role": "assistant", "content": fake.responder(body)},
                                             "eval_count": 120, "eval_duration": 2_000_000_000,
-                                            "prompt_eval_count": 50, "total_duration": 3_000_000_000,
-                                            "load_duration": 1_000_000_000})
+                                            "prompt_eval_count": fake.prompt_tokens,
+                                            "prompt_eval_duration": 500_000_000, "total_duration": 3_000_000_000,
+                                            "load_duration": 1_000_000_000, "done_reason": fake.done_reason})
                 return self._send(404, {"error": "not found"})
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -189,10 +205,66 @@ def test_out_of_memory_on_the_gpu_retries_once_on_the_cpu_and_records_it(fake):
     b = LA.OllamaBackend(f.url, MODEL)
     client = LA.LocalAIClient(b, LA.GenerationParams(retries=1))
     out = client.generate_json("t", "s", "u", {"type": "object"}, no_check)
-    assert out["device"] == "cpu" and out["attempts"][0] == {"attempt": 1, "device": "cuda", "error": "out of memory"}
+    assert out["device"] == "cpu" and out["attempts"][0] == {"attempt": 1, "device": "cuda", "seed": 7,
+                                                             "error": "out of memory"}
+    assert out["placement"]["where"] == "cpu" and out["attempts"][1]["requested_device"] == "cpu"
     assert client.devices_used == ["cpu"]
     with pytest.raises(LA.OutOfMemory):
         LA.LocalAIClient(b, allow_cpu_fallback=False).generate_json("t", "s", "u", {"type": "object"}, no_check)
+
+
+def test_the_device_recorded_is_where_the_runtime_really_put_the_model(fake):
+    f = fake()
+    b = LA.OllamaBackend(f.url, MODEL)
+    out = LA.LocalAIClient(b).generate_json("t", "s", "u", {"type": "object"}, no_check)
+    assert out["device"] == "cuda" and out["placement"]["where"] == "gpu" and out["placement"]["gpu_fraction"] == 1.0
+    assert out["placement"]["context_length"] == 16384 and out["attempts"][0]["requested_device"] == "cuda"
+    out = LA.LocalAIClient(b, LA.GenerationParams(device="cpu")).generate_json("t", "s", "u", {"type": "object"},
+                                                                              no_check)
+    assert out["device"] == "cpu" and out["placement"]["where"] == "cpu" and out["placement"]["size_vram_bytes"] == 0
+    split = fake(vram_fraction=0.6)                               # asked for the GPU, the runtime split the model
+    out = LA.LocalAIClient(LA.OllamaBackend(split.url, MODEL)).generate_json("t", "s", "u", {"type": "object"},
+                                                                            no_check)
+    assert out["device"] == "split (GPU and CPU)" and out["placement"]["gpu_fraction"] == 0.6
+    assert LA.describe_placement(0, 0)["where"] == "unknown" and LA.describe_placement(10, 20)["gpu_fraction"] == 1.0
+
+
+def test_a_prompt_that_filled_the_context_window_or_a_cut_off_reply_is_refused_without_retrying(fake):
+    f = fake(prompt_tokens=16300)                    # plus the 120-token reply: the 16,384-token window is full
+    with pytest.raises(LA.InvalidOutput, match="context window") as e:
+        LA.LocalAIClient(LA.OllamaBackend(f.url, MODEL), LA.GenerationParams(retries=2)).generate_json(
+            "t", "s", "u", {"type": "object"}, no_check)
+    assert len([r for r in f.requests if r[1] == "/api/chat"]) == 1 and len(e.value.attempts) == 1
+    g = fake(done_reason="length")
+    with pytest.raises(LA.InvalidOutput, match="cut off"):
+        LA.LocalAIClient(LA.OllamaBackend(g.url, MODEL), LA.GenerationParams(retries=2)).generate_json(
+            "t", "s", "u", {"type": "object"}, no_check)
+    assert len([r for r in g.requests if r[1] == "/api/chat"]) == 1
+    ok = fake(prompt_tokens=14000)                   # 14,000 + 120 fits
+    assert LA.LocalAIClient(LA.OllamaBackend(ok.url, MODEL)).generate_json(
+        "t", "s", "u", {"type": "object"}, no_check)["output"] == {"answer": "ok"}
+
+
+def test_each_retry_uses_a_new_recorded_seed(fake):
+    replies = iter([json.dumps({"answer": "no"}), OK])
+    f = fake(responder=lambda body: next(replies))
+    out = LA.LocalAIClient(LA.OllamaBackend(f.url, MODEL), LA.GenerationParams(seed=7, retries=1)).generate_json(
+        "t", "s", "u", {"type": "object"}, lambda o: [] if o.get("answer") == "ok" else ["wrong"])
+    seeds = [r[2]["options"]["seed"] for r in f.requests if r[1] == "/api/chat"]
+    assert seeds == [7, 8] and [a["seed"] for a in out["attempts"]] == [7, 8] and out["params"]["seed"] == 8
+
+
+def test_a_remote_model_is_refused_and_the_verified_build_is_recognised(fake):
+    for kw in (dict(extra_tag={"remote_host": "https://ollama.com:443", "remote_model": MODEL}, size=384),
+               dict(extra_show={"remote_host": "https://ollama.com:443"}), dict(size=384)):
+        with pytest.raises(LA.NotLocal, match="not local weights"):
+            LA.OllamaBackend(fake(**kw).url, MODEL).identify()
+    assert LA.OllamaBackend(fake().url, MODEL).identify()["digest_matches_verified"] is False
+    real = "d8b0f5e9760cd1682034f292d7ef72ec46f432149be0df7574bf2d6e92e38c04"
+    ident = LA.OllamaBackend(fake(digest=real).url, MODEL).identify()
+    assert ident["digest_matches_verified"] is True and ident["local_weights"] is True
+    assert ident["architecture"] == "qwen35" and ident["trained_context"] == 262144
+    assert "presence_penalty" in ident["default_parameters"]
 
 
 def test_timeouts_and_retry_limits_hold(fake):
@@ -386,6 +458,7 @@ def test_a_full_assistant_cycle_through_the_ollama_client_unloads_and_records_th
     m = v.manifests[v.proposals[rep["recorded"][0]["proposal_id"]]["manifest_sha"]]
     assert m["runtime"]["backend"] == "ollama" and m["runtime"]["endpoint"] == "loopback"
     assert m["model"]["model_digest"] == "d" * 64 and m["quantization"] == "Q4_K_M" and m["device"]["used"] == "cuda"
+    assert m["device"]["placement"]["where"] == "gpu" and m["generation"]["attempts"][0]["seed"] == 7
     assert reg.population()["registered_experiments"] == 2 and reg.verify()["ok"]
     busy = LA.GpuLease(str(tmp_path / "gpu.lock"), status_fn=status(3000), procs_fn=lambda: [])
     n0 = len(f.requests)
@@ -393,3 +466,12 @@ def test_a_full_assistant_cycle_through_the_ollama_client_unloads_and_records_th
     assert rep2["device"]["device"] == "cpu"                       # VRAM short: the model runs on the CPU instead
     chats2 = [r[2] for r in f.requests[n0:] if r[1] == "/api/chat"]
     assert len(chats2) == 3 and all(c["options"].get("num_gpu") == 0 for c in chats2)
+    v = reg.view()
+    m2 = v.manifests[v.proposals[rep2["recorded"][0]["proposal_id"]]["manifest_sha"]]
+    assert m2["device"]["used"] == "cpu" and m2["device"]["placement"]["where"] == "cpu"
+    bad = fake(responder=lambda body: "not json")                  # a refused generation keeps its attempts
+    rep3 = RA.run_cycle(reg, LA.OllamaBackend(bad.url, MODEL), str(tmp_path / "out3"),
+                        lease=LA.GpuLease(str(tmp_path / "gpu.lock"), status_fn=status(7200), procs_fn=lambda: []))
+    m3 = reg.view().manifests[reg.view().proposals[rep3["recorded"][0]["proposal_id"]]["manifest_sha"]]
+    assert m3["validation"]["outcome"] == "rejected" and len(m3["generation"]["attempts"]) == 2
+    assert m3["device"]["used"] == "cuda" and m3["generation"]["attempts"][0]["errors"] == ["output is not valid JSON"]

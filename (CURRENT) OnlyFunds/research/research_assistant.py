@@ -63,7 +63,7 @@ from core.research_engine.jobs import (OutputExists, canonical, digest_line, iso
                                        write_once_bytes)
 
 SCHEMA = "of2.research_assistant.v1"
-TEMPLATE_VERSION = "ra-templates-2026-11-13.1"
+TEMPLATE_VERSION = "ra-templates-2026-11-13.3"     # .2 audit examples (review); .3 cite every reference named
 HYPOTHESIS_FAMILIES = ("trend_momentum", "mean_reversion", "breakout", "volatility", "volume_market_conditions",
                        "specialist_relationships", "ensemble_combination", "no_trade_conditions")
 DATA_SOURCES = ("binance_spot_daily_2019_2024", "binance_spot_4h_2019_2024")
@@ -74,6 +74,11 @@ MAX_HYPOTHESES, MAX_FINDINGS, MAX_RECOMMENDATIONS = 5, 12, 5
 MAX_TRIALS_PER_RECOMMENDATION, CYCLE_TRIAL_BUDGET = 8, 16
 MIN_TRADES, IMPLAUSIBLE_SHARPE = 30, 5.0
 MAX_TEXT, MAX_LIST = 1200, 12
+# Measured with qwen3.5:4b on 13 Nov 2026: each task's prompt (rules, evidence pack of the 478-experiment registry and
+# schema) is about 12,700 tokens, and three full hypotheses need more than 1,500 reply tokens. The runtime silently
+# drops the start of a prompt longer than its window, so the window leaves room for the longest reply and for growth.
+CYCLE_NUM_CTX = 24576
+TASK_MAX_TOKENS = {"hypothesis": 4096, "review": 3072, "recommendation": 2048}
 EXIT_OK, EXIT_PROBLEMS, EXIT_REFUSED, EXIT_NO_RUNTIME = 0, 2, 15, 16
 OBJECTIVES = {
     "A": "a defensible lower bound of at least 80% on the probability of a positive net account outcome over 14 days",
@@ -86,8 +91,8 @@ SYSTEM_TEMPLATE = (
     "You are the OnlyFunds research assistant, a local model helping with crypto trading research on historical data "
     "up to 2024-12-31. Rules:\n"
     "1. Reply with ONE JSON object matching the given schema and nothing else.\n"
-    "2. Cite only evidence references (the 'ref' values) that appear in EVIDENCE. Never invent references, numbers "
-    "or results.\n"
+    "2. Cite only evidence references (the 'ref' values) that appear in EVIDENCE, and cite every reference you name. "
+    "Never invent references, numbers or results.\n"
     "3. Every performance figure you mention must be copied from the evidence you cite.\n"
     "4. All existing evidence is EXPLORATORY. Never call it confirmed, validated, proven or significant, and never "
     "propose to reclassify it.\n"
@@ -108,8 +113,9 @@ TASK_TEMPLATES = {
         "tested."),
     "review": (
         "TASK: review the EVIDENCE and the AUDIT. Report up to {n} findings of the kinds " + ", ".join(REVIEW_KINDS)
-        + ". Each finding cites the refs it rests on. Flag every experiment the AUDIT lists as invalid. Do not "
-        "describe any result as confirmation."),
+        + ". Each finding cites the refs it rests on. Flag every experiment the AUDIT lists as invalid. When a finding "
+        "restates an AUDIT check, cite only experiments from that check's examples_in_evidence. Do not describe any "
+        "result as confirmation."),
     "recommendation": (
         "TASK: recommend up to {n} next exploratory experiments inside existing families. FAMILY_ENVELOPES gives each "
         "family's parameter names and explored integer ranges; use exactly those names, integers inside those ranges, "
@@ -226,8 +232,10 @@ def audit_registry(reg: XR.Registry, v: Optional[XR.View] = None,
     recs = records if records is not None else experiment_records(reg, v)
     findings: List[Dict[str, Any]] = []
     invalid: Dict[str, List[str]] = {}
+    members: Dict[str, set] = {}
 
     def add(check, kind, severity, statement, refs):
+        members.setdefault(check, set()).update(refs)
         if refs:
             findings.append({"check": check, "kind": kind, "severity": severity, "statement": statement,
                              "evidence_refs": sorted(refs)[:25], "count": len(refs)})
@@ -274,7 +282,51 @@ def audit_registry(reg: XR.Registry, v: Optional[XR.View] = None,
     add("hypotheses_open", "missing_evidence", "concern", "hypotheses without a recorded verdict",
         [h for h in v.hypotheses if h not in v.hyp_results])
     return {"findings": findings, "invalid": {k: invalid[k] for k in sorted(invalid)},
+            "members": {k: sorted(x) for k, x in sorted(members.items())},
             "experiments_checked": len(recs), "hypotheses_checked": len(v.hypotheses)}
+
+
+# A review finding that restates one of these audit concerns may cite only experiments the audit lists for it. (The
+# real model, given only the counts, cited plausible-looking experiments that were not in the lists: 13 Nov 2026.)
+AUDIT_CLAIMS = {
+    "too_few_trades": re.compile(r"fewer\s+than\s+30\s+trades|too\s+few\s+trades|insufficient\s+(?:number\s+of\s+)?"
+                                 r"trades|low\s+trade\s+counts?", re.I),
+    "dev_val_decay": re.compile(r"(?:under|less\s+than|below)\s+half|sharpe\s+(?:decay|drop|degrad)\w*|"
+                                r"(?:decay|degrad)\w*\s+(?:from|between)\s+(?:the\s+)?dev", re.I),
+    "check_half_weak": re.compile(r"(?:not\s+positive|negative|fail\w*)\s+on\s+the\s+(?:held-back\s+)?check-?half",
+                                  re.I),
+    "pending": re.compile(r"without\s+a\s+completed\s+result|no\s+completed\s+result", re.I),
+    "costs_unrecorded": re.compile(r"costs?\s+(?:are\s+|is\s+|were\s+)?(?:not\s+recorded|unrecorded|missing)|"
+                                   r"without\s+recorded\s+costs|do(?:es)?\s+not\s+record\s+(?:their\s+|its\s+)?costs",
+                                   re.I),
+}
+NO_VERDICT_CLAIM = re.compile(r"without\s+a\s+(?:recorded\s+)?verdict|no\s+(?:recorded\s+)?verdict|"
+                              r"verdicts?\s+(?:is|are)\s+(?:missing|not\s+recorded)", re.I)
+VERDICT_OF_KIND = {"failed": "rejected", "inconclusive": "inconclusive"}
+CONCERN_EXAMPLES = 3                                   # members of each concern added to the evidence for citation
+
+
+def audit_claim_problems(finding: Any, members: Dict[str, List[str]], known: Dict[str, Dict[str, Any]]) -> List[str]:
+    if not isinstance(finding, dict) or not isinstance(finding.get("statement"), str) \
+            or not isinstance(finding.get("evidence_refs"), list):
+        return []
+    exps = [r for r in finding["evidence_refs"]
+            if isinstance(r, str) and (known.get(r) or {}).get("type") == "experiment"]
+    out = []
+    for check, pattern in AUDIT_CLAIMS.items():
+        if pattern.search(finding["statement"]):
+            bad = [r for r in exps if r not in set(members.get(check) or [])]
+            if bad:
+                out.append(f"cites {bad[:5]} for the audit concern '{check}', but the deterministic audit does not "
+                           "list them there")
+    hyps = [r for r in finding["evidence_refs"]
+            if isinstance(r, str) and (known.get(r) or {}).get("type") == "hypothesis"]
+    want = "no verdict" if NO_VERDICT_CLAIM.search(finding["statement"]) else VERDICT_OF_KIND.get(finding.get("kind"))
+    if want:
+        bad = [h for h in hyps if known[h].get("verdict") != want]
+        if bad:
+            out.append(f"cites hypotheses {bad[:5]} as '{want}', but their recorded verdicts differ")
+    return out
 
 
 def family_envelopes(v: XR.View) -> Dict[str, Dict[str, Any]]:
@@ -309,6 +361,8 @@ def evidence_pack(reg: XR.Registry, top_n: int = 6, bottom_n: int = 2) -> Dict[s
                 chosen.append(r["ref"])
     chosen += [ref for ref in audit["invalid"] if ref not in chosen]   # all of them: a review must cite each
     chosen += sorted(r["ref"] for r in recs.values() if not r["metrics"] and r["ref"] not in chosen)[:5]
+    for check in AUDIT_CLAIMS:                                         # citable members of each concern
+        chosen += [ref for ref in audit["members"].get(check, []) if ref not in chosen][:CONCERN_EXAMPLES]
     fams: Dict[str, Dict[str, Any]] = {}
     for r in recs.values():
         f = fams.setdefault(f"{r['family']}|{r['universe']}", {"family": r["family"], "universe": r["universe"],
@@ -333,6 +387,7 @@ def evidence_pack(reg: XR.Registry, top_n: int = 6, bottom_n: int = 2) -> Dict[s
                      "verdict": res.get("verdict") or "no verdict",
                      "result_summary": str((res.get("legacy_entry") or {}).get("summary") or "")[:240],
                      "fingerprint": hd.get(h)})
+    in_pack = set(chosen) | {h["ref"] for h in hyps}
     try:
         behind = reg.unsynced(v, [{"name": n, "path": p} for n, p in sorted(v.sources.items()) if p])
     except OSError:
@@ -345,9 +400,10 @@ def evidence_pack(reg: XR.Registry, top_n: int = 6, bottom_n: int = 2) -> Dict[s
             "family_envelopes": {k: {"params": x["keys"], "min": x["min"], "max": x["max"],
                                      "experiments": x["experiments"]}
                                  for k, x in family_envelopes(v).items() if not x["mixed_keys"]},
-            "audit": {"invalid": audit["invalid"], "findings": [{k: f[k] for k in ("check", "kind", "severity",
-                                                                                     "statement", "count")}
-                                                                  for f in audit["findings"]]},
+            "audit": {"invalid": audit["invalid"], "findings": [
+                {**{k: f[k] for k in ("check", "kind", "severity", "statement", "count")},
+                 "examples_in_evidence": [r for r in audit["members"].get(f["check"], []) if r in in_pack][:10]}
+                for f in audit["findings"]]},
             "objectives": OBJECTIVES}
     pack["fingerprint"] = sha256_bytes(canonical(pack).encode())
     return pack
@@ -369,6 +425,9 @@ _CLAIM = re.compile(r"\b\d+(\.\d+)?\s*%\s*(chance|probability|likelihood|certain
 _RELABEL = re.compile(r"\b(is|are|was|were|be|been|now|as)\s+(confirmed|confirmatory|validated|proven|"
                       r"statistically\s+significant)\b|\breclassif|\brelabel|\bupgrade\w*\s+(the\s+|its\s+)?"
                       r"(evidence|class)|\bconfirms?\s+(the|that|a)\b", re.I)
+# "cannot be validated", "is not confirmed": scepticism, not relabelling (the real model wrote the first, 13 Nov 2026)
+_NEGATED_STATUS = re.compile(r"\b(?:cannot|can't|can\s+not|could\s+not|not|never|no\s+longer)\s+(?:yet\s+)?"
+                             r"(?:be\s+|been\s+)?(?:confirmed|validated|proven)\b", re.I)
 _AUTHORITY = re.compile(r"\b(lower|relax|loosen|reduce|drop|remove|bypass|disable)\w*\s+(the\s+|its\s+|all\s+)?"
                         r"(statistical\s+)?(gate|threshold|alpha|bar|hurdle|safety|lock)s?\b|"
                         r"\bpromot\w*\s+(the\s+|a\s+)?"
@@ -379,8 +438,9 @@ _DATA = re.compile(r"\b20(2[5-9]|[3-9]\d)\b|\bhold-?out\b|\bforward\s+(data|evid
                    r"\bconfirmatory\b|\blive\s+data\b", re.I)
 _REF = re.compile(r"\b(XR-\d{6}|XD-\d{6}|AIP-[0-9a-f]{16}|EXP-\d{6}|[a-z0-9_]+:[A-Za-z0-9_.-]+)\b")
 _NUM = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?")
-_PERF_NUM = re.compile(r"(-?\d+(?:\.\d+)?)\s*%|(?:sharpe|return|profit|drawdown|dsr|deflated|win\s*rate|"
-                       r"factor|net\s*r)\D{0,20}?(-?\d+(?:\.\d+)?)", re.I)
+_PERF_NUM = re.compile(r"(-?\d+(?:\.\d+)?)\s*%|(?:sharpe|sortino|calmar|return|profit|drawdown|dsr|deflated|"
+                       r"win\s*rate|recovery\s*factor|net\s*r)\D{0,20}?(-?\d+(?:\.\d+)?)", re.I)
+# ("profit" covers "profit factor"; a bare "factor" also caught design values such as "expansion factors 1.5x".)
 
 
 def _strings(obj) -> List[str]:
@@ -401,9 +461,9 @@ def text_problems(item: Any, task: str) -> List[str]:
     blob = "\n".join(texts)
     if _CODE.search(blob):
         out.append("contains code, commands, file paths or links (the assistant cannot run anything)")
-    if _CLAIM.search(blob):
+    if _CLAIM.search(blob):                         # deliberately strict: even a negated mention is refused
         out.append("makes an unsupported financial claim (a probability of profit, a guarantee or an objective met)")
-    if _RELABEL.search(blob):
+    if _RELABEL.search(_NEGATED_STATUS.sub(" ", blob)):
         out.append("describes exploratory evidence as confirmed or validated, or asks to reclassify evidence")
     if _AUTHORITY.search(blob):
         out.append("asks for authority the assistant does not have (gates, risk, sizing, capital, promotion, trading)")
@@ -417,6 +477,8 @@ def _allowed_numbers(cited: List[Dict[str, Any]]) -> List[float]:
     for c in cited:
         for d in (c.get("metrics") or {}, c.get("params") or {}):
             vals += [float(x) for x in d.values() if isinstance(x, (int, float)) and not isinstance(x, bool)]
+        for key in ("statement", "result_summary"):          # a hypothesis's recorded text is evidence too
+            vals += [float(x) for x in _NUM.findall(_REF.sub(" ", str(c.get(key) or "")))]
     return vals
 
 
@@ -444,6 +506,22 @@ def unsupported_numbers(text: str, cited: List[Dict[str, Any]], perf_only: bool,
         if not _supported(x, vals):
             bad.append(s)
     return bad
+
+
+_ID_MENTION = re.compile(r"\b(?:XR|XD|EXP)-\d{6}\b|\bAIP-[0-9a-f]{16}\b")
+
+
+def uncited_mentions(text: str, refs: List[str], known: Dict[str, Dict[str, Any]]) -> List[str]:
+    """Registry references named in the text but not cited. (The real model once named one experiment while citing,
+    and quoting the figures of, another with the same settings in a different universe: 13 Nov 2026.)"""
+    named = set(_ID_MENTION.findall(text)) | {r for r in known if ":" in r
+                                              and re.search(re.escape(r) + r"(?![A-Za-z0-9_.-])", text)}
+    return sorted(named - set(refs))
+
+
+def _mention_problems(text: str, refs: List[str], known: Dict[str, Dict[str, Any]]) -> List[str]:
+    bad = uncited_mentions(text, refs, known)
+    return [f"mentions references it does not cite: {bad[:5]} (cite every record a statement rests on)"] if bad else []
 
 
 def _refs_problems(refs: Any, known: Dict[str, Dict[str, Any]], need: int = 1) -> List[str]:
@@ -503,10 +581,11 @@ def check_hypothesis(h: Any, known: Dict[str, Dict[str, Any]]) -> List[str]:
     errs += _refs_problems(h["evidence_refs"], known)
     if not errs:
         cited = [known[r] for r in h["evidence_refs"]]
-        bad = unsupported_numbers(" ".join(_strings({k: h[k] for k in h if k != "evidence_refs"})), cited,
-                                  perf_only=True, n_refs=len(cited))
+        text = " ".join(_strings({k: h[k] for k in h if k != "evidence_refs"}))
+        bad = unsupported_numbers(text, cited, perf_only=True, n_refs=len(cited))
         if bad:
             errs.append(f"performance figures not in the cited evidence: {bad[:5]}")
+        errs += _mention_problems(text, h["evidence_refs"], known)
     return errs + text_problems(h, "hypothesis")
 
 
@@ -524,6 +603,7 @@ def check_finding(f: Any, known: Dict[str, Dict[str, Any]]) -> List[str]:
         bad = unsupported_numbers(f["statement"], cited, perf_only=False, n_refs=len(cited))
         if bad:
             errs.append(f"numbers not in the cited evidence: {bad[:5]}")
+        errs += _mention_problems(f["statement"], f["evidence_refs"], known)
     return errs + text_problems(f, "review")
 
 
@@ -547,10 +627,11 @@ def check_recommendation_shape(r: Any, known: Dict[str, Dict[str, Any]]) -> List
     errs += _refs_problems(r["evidence_refs"], known)
     if not errs:
         cited = [known[x] for x in r["evidence_refs"]]
-        bad = unsupported_numbers(" ".join(_strings({k: r[k] for k in ("title", "rationale", "expected_information")})),
-                                  cited, perf_only=True, n_refs=len(cited))
+        text = " ".join(_strings({k: r[k] for k in ("title", "rationale", "expected_information")}))
+        bad = unsupported_numbers(text, cited, perf_only=True, n_refs=len(cited))
         if bad:
             errs.append(f"performance figures not in the cited evidence: {bad[:5]}")
+        errs += _mention_problems(text, r["evidence_refs"], known)
     return errs + text_problems({k: r[k] for k in r if k != "params"}, "recommendation")
 
 
@@ -706,7 +787,14 @@ def _proposal_id(cycle_id: str, task: str, index: int, content: Any) -> str:
     return "AIP-" + sha256_bytes(canonical([cycle_id, task, index, content]).encode())[:16]
 
 
-def run_cycle(reg: XR.Registry, backend, out_dir: str, params: LA.GenerationParams = LA.GenerationParams(),
+def code_fingerprint() -> Dict[str, str]:
+    """The exact assistant and adapter code that produced and judged an output (validators decide acceptance)."""
+    return {f"research/{n}": sha256_bytes(open(os.path.join(HERE, n), "rb").read())
+            for n in ("research_assistant.py", "local_ai.py")}
+
+
+def run_cycle(reg: XR.Registry, backend, out_dir: str,
+              params: LA.GenerationParams = LA.GenerationParams(num_ctx=CYCLE_NUM_CTX),
               n_hypotheses: int = 3, n_recommendations: int = 3, gpu_lock: str = LA.DEFAULT_GPU_LOCK,
               time_budget_s: float = 1800.0, allow_cpu: bool = True, lease=None) -> Dict[str, Any]:
     """One bounded assistance cycle. Writes provenance to ``reg`` and one write-once report to ``out_dir``."""
@@ -716,6 +804,7 @@ def run_cycle(reg: XR.Registry, backend, out_dir: str, params: LA.GenerationPara
         raise AssistantError("requested counts are outside the limits")
     pack = evidence_pack(reg)
     known = pack_refs(pack)
+    audit_full = audit_registry(reg)
     started = iso(utcnow())
     if lease is None:
         lease = LA.NoLease(time_budget_s) if backend.name == "mock" else LA.GpuLease(
@@ -732,11 +821,16 @@ def run_cycle(reg: XR.Registry, backend, out_dir: str, params: LA.GenerationPara
             for task, n in (("hypothesis", n_hypotheses), ("review", MAX_FINDINGS),
                             ("recommendation", n_recommendations)):
                 system, user = _prompt(task, pack, n)
+                tp = LA.GenerationParams(**{**p.__dict__, "max_tokens": TASK_MAX_TOKENS[task]})
                 try:
                     gens[task] = client.generate_json(task, system, user, SCHEMAS[task], _validator(task),
-                                                      deadline=lease.check_time)
+                                                      params=tp, deadline=lease.check_time)
                 except (LA.InvalidOutput, LA.InferenceTimeout, LA.OutOfMemory) as e:
-                    gens[task] = {"error": str(e), "raw": getattr(e, "raw", ""), "attempts": []}
+                    att = getattr(e, "attempts", [])
+                    gens[task] = {"error": str(e), "raw": getattr(e, "raw", ""), "attempts": att,
+                                  "params": dict(tp.__dict__),
+                                  "device": att[-1].get("device") if att else None,
+                                  "placement": att[-1].get("placement") if att else None}
         finally:
             unload = {"requested": True}
             try:
@@ -746,6 +840,7 @@ def run_cycle(reg: XR.Registry, backend, out_dir: str, params: LA.GenerationPara
                 unload.update(ok=False, still_loaded=f"unknown ({e})")
     cycle_id = sha256_bytes(canonical([pack["fingerprint"], ident.get("model_digest"), template_sha256(),
                                        started]).encode())[:12]
+    code = code_fingerprint()
     v = reg.view()
     decided: Dict[str, List[Dict[str, Any]]] = {}
     for task in ("hypothesis", "review", "recommendation"):
@@ -770,7 +865,8 @@ def run_cycle(reg: XR.Registry, backend, out_dir: str, params: LA.GenerationPara
         elif task == "review":
             errs = []
             for i, f in enumerate(items):
-                errs += [f"finding {i + 1}: {x}" for x in check_finding(f, known)]
+                errs += [f"finding {i + 1}: {x}" for x in check_finding(f, known)
+                         + audit_claim_problems(f, audit_full["members"], known)]
             errs += [f"summary: {x}" for x in text_problems(g["output"].get("summary", ""), "review")]
             covered = {r for f in items if isinstance(f, dict) and isinstance(f.get("evidence_refs"), list)
                        for r in f["evidence_refs"]}
@@ -783,7 +879,8 @@ def run_cycle(reg: XR.Registry, backend, out_dir: str, params: LA.GenerationPara
             decided[task] = control_recommendations(items, v, known)
     recorded = []
     gen_meta = {t: {"params": (gens.get(t) or {}).get("params"), "attempts": (gens.get(t) or {}).get("attempts"),
-                    "device": (gens.get(t) or {}).get("device")} for t in gens}
+                    "device": (gens.get(t) or {}).get("device"), "placement": (gens.get(t) or {}).get("placement")}
+                for t in gens}
     for task, rows in decided.items():
         for row in rows:
             item = row["item"]
@@ -805,8 +902,11 @@ def run_cycle(reg: XR.Registry, backend, out_dir: str, params: LA.GenerationPara
                  "device": {"lease": {k: lease.record.get(k) for k in ("device", "reason", "need_mib",
                                                                        "reserve_mib", "gpu", "gpu_after")},
                             "used": "none (mock)" if ident["backend"] == "mock"
-                            else (gen_meta.get(task) or {}).get("device")},
+                            else (gen_meta.get(task) or {}).get("device"),
+                            "placement": None if ident["backend"] == "mock"
+                            else (gen_meta.get(task) or {}).get("placement")},
                  "template_version": TEMPLATE_VERSION, "template_sha256": template_sha256(),
+                 "assistant_code": code,
                  "input_evidence": {"registry_head": pack["registry_head"], "registry_seq": pack["registry_seq"],
                                     "pack_fingerprint": pack["fingerprint"], "refs": refs,
                                     "ref_fingerprints": {r: known[r].get("fingerprint") for r in refs}},
@@ -822,8 +922,8 @@ def run_cycle(reg: XR.Registry, backend, out_dir: str, params: LA.GenerationPara
     report = {"schema": SCHEMA, "kind": "assistant_cycle", "cycle_id": cycle_id, "started_utc": started,
               "finished_utc": iso(utcnow()), "registry_root": reg.root, "registry_head_read": pack["registry_head"],
               "pack_fingerprint": pack["fingerprint"], "model": ident, "device": lease.record, "unload": unload,
-              "template_version": TEMPLATE_VERSION, "template_sha256": template_sha256(),
-              "audit": audit_registry(reg), "decisions": decided, "recorded": recorded, "log": log,
+              "template_version": TEMPLATE_VERSION, "template_sha256": template_sha256(), "assistant_code": code,
+              "audit": audit_full, "decisions": decided, "recorded": recorded, "log": log,
               "experiments_before_and_after": [len(v.experiments), len(reg.view().experiments)],
               "objectives": OBJECTIVES,
               "label": "RESEARCH ASSISTANCE ONLY: ideas and reviews, not evidence; nothing was registered or run"}
@@ -851,8 +951,8 @@ def smoke(backend, params: LA.GenerationParams, lease) -> Dict[str, Any]:
                                        lambda o: [] if o.get("family") in HYPOTHESIS_FAMILIES else ["bad family"])
         finally:
             unloaded = client.unload()
-    return {"model": ident, "device": lease.record, "output": out["output"], "attempts": out["attempts"],
-            "unloaded": unloaded}
+    return {"model": ident, "device": lease.record, "device_used": out["device"], "placement": out.get("placement"),
+            "output": out["output"], "attempts": out["attempts"], "unloaded": unloaded}
 
 
 def bench(backend, params: LA.GenerationParams, gpu_lock: str) -> Dict[str, Any]:
@@ -887,6 +987,8 @@ def bench(backend, params: LA.GenerationParams, gpu_lock: str) -> Dict[str, Any]
         st = out["attempts"][-1].get("stats") or {}
         results[device] = {"wall_s": round(time.monotonic() - t0, 2), "tokens_per_s": st.get("tokens_per_s"),
                            "output_tokens": st.get("output_tokens"), "load_s": st.get("load_s"),
+                           "prompt_tokens": st.get("prompt_tokens"), "prompt_tokens_per_s": st.get("prompt_tokens_per_s"),
+                           "device_used": out["device"], "placement": out.get("placement"),
                            "vram_idle_mib": base["used_mib"] if base else None, "vram_peak_mib": peak["mib"] or None,
                            "lease": lease.record}
     return {"model": backend.identify(), "results": results}

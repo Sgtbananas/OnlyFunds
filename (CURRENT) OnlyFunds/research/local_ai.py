@@ -23,10 +23,17 @@ removed. The model's text is data: nothing here executes it.
 example the nightly exploration's XGBoost training) as a GPU job in progress; picks ``cuda`` or, when allowed, ``cpu``;
 records the device actually used and the VRAM before and after; and enforces a time budget.
 
-The model checked for this adapter (13 Nov 2026, from https://ollama.com/library/qwen3.5:4b and
-https://huggingface.co/Qwen/Qwen3.5-4B): ``qwen3.5:4b``, Qwen3.5-4B post-trained, 4.21B parameters, Q4_K_M weights
-(3.3 GB layer; 4.0 GB download with its BF16 vision projector), Apache-2.0, thinking on by default (turned off here
-with ``think: false``). It is NOT installed: Ollama itself is not installed on this machine.
+**What actually ran** (recorded per request): ``OllamaBackend.placement`` reads ``/api/ps`` after each generation, so
+the provenance says where the weights really were (all on the GPU, all on the CPU, or split) and the context the
+runtime allocated, not just what was asked for. ``identify`` refuses a remote ("cloud") model and records whether the
+local build's digest is the one verified below. The client refuses output when the prompt filled the context window
+(the runtime may have cut the input) or the reply was cut off at the token limit.
+
+The model checked for this adapter (13 Nov 2026, from https://ollama.com/library/qwen3.5:4b, its registry manifest and
+https://huggingface.co/Qwen/Qwen3.5-4B): ``qwen3.5:4b``, Qwen3.5-4B post-trained, 4.21B parameters, Apache-2.0,
+thinking on by default (turned off here with ``think: false``). The tag has two builds; Ollama runs the llama.cpp
+(GGUF) build ``d8b0f5e9760c`` on an NVIDIA GPU: Q4_K_M weights (2.6 GB) plus a BF16 vision projector (676 MB), 3.3 GB
+in all. The tag's other build (MLX, ``7f3251fa6878``, 4.0 GB) is not used here.
 """
 from __future__ import annotations
 
@@ -53,15 +60,21 @@ from core.research_engine.jobs import instance_lock, iso, sha256_bytes, utcnow  
 DEFAULT_URL = "http://127.0.0.1:11434"
 DEFAULT_MODEL = "qwen3.5:4b"
 DEFAULT_GPU_LOCK = os.path.join(APP, "state", "gpu", "gpu.lock")
-LLM_VRAM_NEED_MIB = 4600            # 3.3 GB Q4_K_M weights + KV cache and runtime at a 16k context (estimate)
+LLM_VRAM_NEED_MIB = 4800            # measured 13 Nov 2026 (qwen3.5:4b, Ollama 0.40.16): 4,559 MiB above idle at the
+                                    # assistant's 24,576-token context (4,279 at 16,384), plus a margin
 VRAM_RESERVE_MIB = 1024             # left for the desktop and other applications
 VERIFIED_MODELS = {
     "qwen3.5:4b": {"source": "https://ollama.com/library/qwen3.5:4b",
                    "weights": "https://huggingface.co/Qwen/Qwen3.5-4B",
                    "publisher": "Qwen team (Alibaba)", "licence": "Apache-2.0", "quantization": "Q4_K_M",
-                   "parameters": "4.21B", "download_gb": 4.0, "model_layer_gb": 3.3, "manifest_digest": "7f3251fa6878",
+                   "parameters": "4.21B", "engine": "llama.cpp (GGUF)", "manifest_digest": "d8b0f5e9760c",
+                   "layers": {"model": "sha256:a9d0a3e1d8c9 (Q4_K_M, 2,648,593,216 bytes)",
+                              "projector": "sha256:e56a899b1540 (BF16, 675,569,120 bytes)",
+                              "license": "sha256:50cbab8a892c", "params": "sha256:9371364b27a5"},
+                   "download_gb": 3.3, "other_build_not_used": "MLX 7f3251fa6878 (4.0 GB)",
                    "thinking_default": "on (disabled per request with think=false)", "checked": "2026-11-13"},
 }
+MIN_LOCAL_MODEL_BYTES = 100_000_000   # a remote ("cloud") entry is a stub of a few hundred bytes, never weights
 
 
 class LocalAIError(RuntimeError):
@@ -85,8 +98,8 @@ class OutOfMemory(LocalAIError):
 
 
 class InvalidOutput(LocalAIError):
-    def __init__(self, errors: List[str], raw: str = ""):
-        self.errors, self.raw = list(errors), raw
+    def __init__(self, errors: List[str], raw: str = "", attempts: Optional[List[Dict[str, Any]]] = None):
+        self.errors, self.raw, self.attempts = list(errors), raw, list(attempts or [])
         super().__init__("model output refused: " + "; ".join(self.errors[:5]))
 
 
@@ -201,15 +214,27 @@ class OllamaBackend:
         if tag is None:
             raise RuntimeUnavailable(f"model {self.model} is not present in the local runtime (not downloaded)")
         show = self._call("/api/show", {"model": self.model})
+        remote = [k for k in ("remote_host", "remote_model") if show.get(k) or tag.get(k)]
+        if remote or int(tag.get("size") or 0) < MIN_LOCAL_MODEL_BYTES:
+            raise NotLocal(f"model {self.model} is not local weights on this machine ({remote or 'no weights'}): a "
+                           "remote model is never used")
         det = show.get("details") or tag.get("details") or {}
         lic = show.get("license") or ""
+        info = show.get("model_info") or {}
+        arch = info.get("general.architecture")
+        verified = VERIFIED_MODELS.get(self.model)
+        digest = str(tag.get("digest") or "")
         return {"backend": "ollama", "runtime": "ollama", "runtime_version": self._call("/api/version").get("version"),
                 "model": self.model, "model_digest": tag.get("digest"), "size_bytes": tag.get("size"),
                 "family": det.get("family"), "parameters": det.get("parameter_size"),
                 "quantization": det.get("quantization_level"), "format": det.get("format"),
+                "architecture": arch, "trained_context": info.get(f"{arch}.context_length") if arch else None,
+                "capabilities": show.get("capabilities"), "default_parameters": show.get("parameters"),
+                "local_weights": True,
+                "digest_matches_verified": bool(verified) and digest.startswith(verified["manifest_digest"]),
                 "licence_sha256": sha256_bytes(lic.encode("utf-8")) if lic else None,
                 "licence_first_line": lic.strip().splitlines()[0][:80] if lic.strip() else None,
-                "verified_reference": VERIFIED_MODELS.get(self.model)}
+                "verified_reference": verified}
 
     def chat(self, system: str, user: str, schema: Dict[str, Any], params: GenerationParams) -> Dict[str, Any]:
         body = {"model": self.model, "stream": False, "format": schema, "think": bool(params.think),
@@ -218,15 +243,27 @@ class OllamaBackend:
         r = self._call("/api/chat", body, timeout=params.timeout_s)
         msg = r.get("message") or {}
         ev, dur = r.get("eval_count") or 0, r.get("eval_duration") or 0
+        pe, pdur = r.get("prompt_eval_count") or 0, r.get("prompt_eval_duration") or 0
         return {"content": msg.get("content") or "",
                 "stats": {"prompt_tokens": r.get("prompt_eval_count"), "output_tokens": ev,
                           "total_s": round((r.get("total_duration") or 0) / 1e9, 3),
                           "load_s": round((r.get("load_duration") or 0) / 1e9, 3),
-                          "tokens_per_s": round(ev / (dur / 1e9), 2) if dur else None}}
+                          "prompt_s": round(pdur / 1e9, 3), "generate_s": round(dur / 1e9, 3),
+                          "prompt_tokens_per_s": round(pe / (pdur / 1e9), 1) if pdur else None,
+                          "tokens_per_s": round(ev / (dur / 1e9), 2) if dur else None,
+                          "done_reason": r.get("done_reason")}}
 
     def loaded(self) -> List[Dict[str, Any]]:
-        return [{"model": m.get("name") or m.get("model"), "size": m.get("size"), "size_vram": m.get("size_vram")}
+        return [{"model": m.get("name") or m.get("model"), "size": m.get("size"), "size_vram": m.get("size_vram"),
+                 "context_length": m.get("context_length")}
                 for m in (self._call("/api/ps").get("models") or [])]
+
+    def placement(self) -> Optional[Dict[str, Any]]:
+        """Where the runtime really holds the model now (``/api/ps``): all on the GPU, all on the CPU, or split."""
+        for m in self.loaded():
+            if m["model"] == self.model:
+                return describe_placement(m.get("size"), m.get("size_vram"), m.get("context_length"))
+        return None
 
     def unload(self, wait_s: float = 15.0) -> bool:
         """Ask the runtime to drop the model now (keep_alive 0) and wait until it is no longer loaded."""
@@ -274,10 +311,15 @@ class MockBackend:
             time.sleep(self.delay_s)
         text = self.responder(self.task, system, user, schema)
         return {"content": text, "stats": {"prompt_tokens": len(system + user) // 4, "output_tokens": len(text) // 4,
-                                           "total_s": self.delay_s, "load_s": 0.0, "tokens_per_s": None}}
+                                           "total_s": self.delay_s, "load_s": 0.0, "tokens_per_s": None,
+                                           "estimated": True}}
 
     def loaded(self) -> List[Dict[str, Any]]:
         return [{"model": "mock-deterministic", "size": 0, "size_vram": 0}] if self.is_loaded else []
+
+    def placement(self) -> Optional[Dict[str, Any]]:
+        return {"where": "none (mock)", "gpu_fraction": 0.0, "size_bytes": 0, "size_vram_bytes": 0,
+                "context_length": None}
 
     def unload(self, wait_s: float = 0.0) -> bool:
         self.is_loaded = False
@@ -285,6 +327,17 @@ class MockBackend:
 
 
 # ---------------------------------------------------------------------------------------------- GPU coordination
+def describe_placement(size: Any, size_vram: Any, context_length: Any = None) -> Dict[str, Any]:
+    """``gpu`` when every byte of the loaded model is in VRAM, ``cpu`` when none is, ``split`` otherwise."""
+    size, vram = int(size or 0), int(size_vram or 0)
+    where = "unknown" if size <= 0 else "gpu" if vram >= size else "cpu" if vram <= 0 else "split"
+    return {"where": where, "gpu_fraction": round(min(vram / size, 1.0), 4) if size > 0 else 0.0,
+            "size_bytes": size, "size_vram_bytes": vram, "context_length": context_length}
+
+
+DEVICE_OF_PLACEMENT = {"gpu": "cuda", "cpu": "cpu", "split": "split (GPU and CPU)"}
+
+
 def _smi(args: List[str], run=subprocess.run) -> Optional[str]:
     try:
         r = run(["nvidia-smi"] + args, capture_output=True, text=True, timeout=15)
@@ -446,26 +499,32 @@ class LocalAIClient:
             if deadline:
                 deadline()
             t0 = time.monotonic()
+            pa = replace(p, seed=p.seed + n)            # the same seed would only repeat the same output
             try:
-                r = self.backend.chat(system, user, schema, p)
+                r = self.backend.chat(system, user, schema, pa)
             except InferenceTimeout as e:
-                attempts.append({"attempt": n + 1, "device": p.device, "error": "timeout"})
+                attempts.append({"attempt": n + 1, "device": pa.device, "seed": pa.seed, "error": "timeout"})
                 self.log({"task": task, "attempt": n + 1, "error": scrub(e)})
                 errors = [str(e)]
                 continue
             except OutOfMemory as e:
-                attempts.append({"attempt": n + 1, "device": p.device, "error": "out of memory"})
+                attempts.append({"attempt": n + 1, "device": pa.device, "seed": pa.seed, "error": "out of memory"})
                 self.log({"task": task, "attempt": n + 1, "error": scrub(e)})
                 if p.device == "cuda" and self.allow_cpu_fallback:
                     p = replace(p, device="cpu")
                     errors = [str(e)]
                     continue
                 raise
-            self.devices_used.append(p.device)
+            placement = self._placement()
+            used = DEVICE_OF_PLACEMENT.get((placement or {}).get("where"), pa.device)
+            self.devices_used.append(used)
             raw = str(r.get("content") or "")
-            rec = {"attempt": n + 1, "device": p.device, "seconds": round(time.monotonic() - t0, 3),
-                   "stats": r.get("stats"), "raw_sha256": sha256_bytes(raw.encode("utf-8"))}
-            errors = self._parse_errors(raw)
+            stats = r.get("stats") or {}
+            rec = {"attempt": n + 1, "device": used, "requested_device": pa.device, "seed": pa.seed,
+                   "placement": placement, "seconds": round(time.monotonic() - t0, 3), "stats": stats,
+                   "raw_sha256": sha256_bytes(raw.encode("utf-8"))}
+            fatal = self._limit_errors(stats, pa)
+            errors = fatal or self._parse_errors(raw)
             obj = None
             if not errors:
                 obj = json.loads(_THINK.sub("", raw).strip())
@@ -473,12 +532,35 @@ class LocalAIClient:
             rec["errors"] = errors[:10]
             attempts.append(rec)
             if not errors:
-                return {"output": obj, "raw": raw, "attempts": attempts, "device": p.device,
-                        "params": asdict(p)}
+                return {"output": obj, "raw": raw, "attempts": attempts, "device": used, "placement": placement,
+                        "params": asdict(pa)}
             self.log({"task": task, "attempt": n + 1, "error": scrub("; ".join(errors[:3]))})
+            if fatal:
+                break                                     # the same request would hit the same limit again
         if attempts and all(a.get("error") == "timeout" for a in attempts):
             raise InferenceTimeout(f"all {len(attempts)} attempt(s) timed out after {p.timeout_s}s each")
-        raise InvalidOutput(errors or ["no valid output"], raw)
+        raise InvalidOutput(errors or ["no valid output"], raw, attempts)
+
+    def _placement(self) -> Optional[Dict[str, Any]]:
+        fn = getattr(self.backend, "placement", None)
+        try:
+            return fn() if fn else None
+        except LocalAIError:
+            return None
+
+    @staticmethod
+    def _limit_errors(stats: Dict[str, Any], p: GenerationParams) -> List[str]:
+        """Refuse output the runtime produced from a possibly cut prompt, or cut off at the token limit. (The runtime
+        silently drops the start of a prompt longer than its context window; measured on Ollama 0.40.16.)"""
+        if stats.get("estimated"):
+            return []                                     # the mock's counts are estimates, not runtime facts
+        pt, ot = stats.get("prompt_tokens"), stats.get("output_tokens") or 0
+        if isinstance(pt, int) and pt + int(ot) >= p.num_ctx:
+            return [f"the prompt ({pt} tokens) and reply filled the {p.num_ctx}-token context window, so the runtime "
+                    "may have cut the input: output refused"]
+        if stats.get("done_reason") == "length":
+            return [f"the reply was cut off at the {p.max_tokens}-token limit: output refused"]
+        return []
 
     def _parse_errors(self, raw: str) -> List[str]:
         if len(raw) > self.max_output_chars:
