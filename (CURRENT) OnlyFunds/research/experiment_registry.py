@@ -1152,18 +1152,23 @@ class Registry:
 
     def selection_population(self, sources=None) -> Dict[str, Any]:
         """The experiments a selection may consider. Refused while any legacy register has lines not yet imported,
-        or any registered experiment has no terminal outcome. Diagnostics are never part of it."""
+        or any registered experiment has no terminal outcome. Diagnostics are never part of it, and neither are the
+        experiments of a locked FORWARD or CONFIRMATORY study: they are judged only by their own study's decision
+        rule, so they are counted apart and an open study never blocks a selection."""
         v = self.view()
         behind = self.unsynced(v, sources)
         if behind:
             raise SelectionRefused(f"legacy registers not fully synchronised ({behind}); run sync-legacy first")
-        pending = sorted(x for x in v.experiments if x not in v.outcomes)
+        studied = {x for x, e in v.experiments.items() if e.get("study_id")}
+        pending = sorted(x for x in v.experiments if x not in v.outcomes and x not in studied)
         if pending:
             raise SelectionRefused(f"{len(pending)} registered experiment(s) have no outcome yet (e.g. {pending[:3]}); "
                                    "finish or abandon them first")
-        eligible = sorted(x for x, o in v.outcomes.items() if o["status"] == "completed")
-        return {"eligible": eligible, "failed_or_abandoned": len(v.outcomes) - len(eligible),
-                "registered_experiments": len(v.experiments), "diagnostics_excluded": len(v.diagnostics)}
+        outcomes = {x: o for x, o in v.outcomes.items() if x not in studied}
+        eligible = sorted(x for x, o in outcomes.items() if o["status"] == "completed")
+        return {"eligible": eligible, "failed_or_abandoned": len(outcomes) - len(eligible),
+                "registered_experiments": len(v.experiments), "diagnostics_excluded": len(v.diagnostics),
+                "study_experiments_excluded": len(studied)}
 
     def status(self, sources=None) -> Dict[str, Any]:
         v = self.scan()

@@ -1,5 +1,6 @@
 """Live data layer tests (no network: fake HTTP session, Binance-format messages)."""
 import json
+import time as _time
 
 import numpy as np
 import pandas as pd
@@ -203,17 +204,33 @@ def test_only_allowlisted_market_data_endpoints():
     assert c.session.calls == []
 
 
-def test_completeness_uses_exchange_clock():
+class _FixedUptime:
+    """live_data's view of the time module, with a deterministic monotonic clock (seconds since boot)."""
+
+    def __init__(self, uptime_s):
+        self.uptime_s = uptime_s
+
+    def monotonic(self):
+        return self.uptime_s
+
+    def __getattr__(self, name):                       # everything else is the real time module
+        return getattr(_time, name)
+
+
+# The client re-syncs when its monotonic clock is more than an hour past the last sync. Setting _synced_at = 0 only
+# expires the sync once the machine has been up for over an hour, so the test pins the elapsed clock and expires the
+# last sync relative to it: just booted, just under an hour (the case that failed after a restart), and a month.
+@pytest.mark.parametrize("uptime_s", [5.0, 59 * 60.0, 30 * 86400.0])
+def test_completeness_uses_exchange_clock(monkeypatch, uptime_s):
     rows = [kline_row(k * H) for k in range(3)]
     c = client([Resp(rows), Resp({"serverTime": 3 * H + 10})])   # klines fetched first, then the clock sync
-    c._synced_at = 0                                   # force a sync
-    real = L.utc_now_ms
-    L.utc_now_ms = lambda: 2 * H + 10                  # local clock one hour behind the exchange
-    try:
-        df = c.klines("BTCUSDT", "1h", 3)
-    finally:
-        L.utc_now_ms = real
+    monkeypatch.setattr(L, "time", _FixedUptime(uptime_s))       # the client's elapsed clock, not the machine's
+    c._synced_at = uptime_s - 3601.0                   # the last sync expired just over an hour ago
+    monkeypatch.setattr(L, "utc_now_ms", lambda: 2 * H + 10)     # local clock one hour behind the exchange
+    df = c.klines("BTCUSDT", "1h", 3)
     assert len(df) == 3                                # exchange clock says all three candles are complete
+    assert c.time_offset_ms == H and c._synced_at == uptime_s    # it re-synced, and recorded the sync time
+    assert c.session.calls[-1][0].endswith("/api/v3/time")
 
 
 def test_long_gap_backfilled_in_pages_never_fabricated():

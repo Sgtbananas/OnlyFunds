@@ -110,6 +110,7 @@
    "test_auto_explore_task.py",
    "test_build_universe.py",
    "test_experiment_registry.py",
+   "test_forward_enrol.py",
    "test_local_ai.py",
    "test_ml_lab.py",
    "test_portfolio_engine.py",

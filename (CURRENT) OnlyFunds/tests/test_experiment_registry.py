@@ -563,8 +563,9 @@ def test_the_module_imports_nothing_that_trades_connects_or_holds_credentials():
                 text = open(os.path.join(d, fn), encoding="utf-8", errors="replace").read()
                 if "import experiment_registry" in text or "from experiment_registry" in text:
                     users.append(fn)
-    # auto_explore: to accept its permits; research_assistant: to read evidence and record AI-proposal provenance
-    assert sorted(users) == ["auto_explore.py", "research_assistant.py"]
+    # auto_explore: to accept its permits; research_assistant: to read evidence and record AI-proposal provenance;
+    # forward_enrol (I8-lite): to lock forward studies, register their arms and check permits before every update
+    assert sorted(users) == ["auto_explore.py", "forward_enrol.py", "research_assistant.py"]
 
 
 def test_the_command_line_reports_and_refuses_with_exit_codes(tmp_path):

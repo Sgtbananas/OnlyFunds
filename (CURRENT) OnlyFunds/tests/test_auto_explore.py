@@ -354,7 +354,10 @@ def test_nothing_outside_the_tests_imports_the_module():
                 src = open(os.path.join(d, fn), encoding="utf-8", errors="replace").read()
                 if re.search(r"^\s*(from|import)\s+(research\.)?auto_explore\b|[\"']auto_explore\.py[\"']", src, re.M):
                     users.append(os.path.relpath(os.path.join(d, fn), ROOT))
-    assert users == []
+    # the one allowed user: the I8-lite forward study reuses the specialist signals and book unchanged. Nothing
+    # outside the tests imports it (tests/test_forward_enrol.py checks), so no trading or live path reaches this
+    # module through it
+    assert users == [os.path.join("research", "forward_enrol.py")]
 
 
 def test_the_frozen_rules_are_read_not_copied():
