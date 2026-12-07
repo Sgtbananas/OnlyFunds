@@ -250,7 +250,7 @@ def test_the_assistant_cannot_register_run_or_bypass_i1(world):
                                 "input_evidence": {**m["input_evidence"], "registry_head": "e" * 64}})
     with pytest.raises(XR.RegistryError, match="never recorded in the default registry"):
         XR.Registry(None).record_ai_proposal({**good, "proposal_id": "AIP-" + "3" * 16})
-    with pytest.raises(XR.RegistryError, match="default registry"):
+    with pytest.raises(RA.ProductionRegistryRefused, match="never writes proposals to the production registry"):
         RA.run_cycle(XR.Registry(None), LA.MockBackend(RA.mock_responder), world["out"])
 
 
@@ -508,7 +508,7 @@ def test_live_trading_stays_locked_and_the_assistant_imports_nothing_that_trades
                 mods.add(node.module or "")
         assert mods <= {"__future__", "argparse", "ipaddress", "json", "os", "re", "subprocess", "sys", "threading",
                         "time", "urllib.error", "urllib.parse", "urllib.request", "dataclasses", "typing",
-                        "core.research_engine.jobs", "experiment_registry", "local_ai"}, (name, mods)
+                        "core.research_engine.jobs", "experiment_registry", "local_ai", "gpu_lease"}, (name, mods)
         for word in ("ccxt", "trade_execution", "paper_trader", "coinex", "market_intake", "paper_access",
                      "core.stats", "requests.", "import requests"):
             assert word not in src, (name, word)
@@ -558,3 +558,151 @@ def test_the_command_line_runs_a_mock_cycle_and_reports_a_missing_runtime(world,
     assert code == RA.EXIT_OK and doc["status"] == "DONE" and ["review", "accepted"] in doc["recorded"]
     code, doc = run("--url", "http://10.1.2.3:11434", "status")
     assert code == RA.EXIT_REFUSED and "loopback" in doc["reason"]
+
+
+# ---------------------------------------------------------------------------------------------- production registry
+class Untouchable:
+    """A real-model backend that must never be reached."""
+    name = "ollama"
+
+    def __getattr__(self, item):
+        raise AssertionError(f"the backend was used ({item})")
+
+
+def _tree(folder):
+    return {os.path.relpath(os.path.join(d, n), folder): open(os.path.join(d, n), "rb").read()
+            for d, _, names in os.walk(folder) for n in names}
+
+
+def test_the_production_registry_is_refused_for_every_backend_under_any_spelling(world, tmp_path, monkeypatch, capsys):
+    import shutil
+    prod = world["reg"].root                              # stands in for state/research_registry in this test
+    monkeypatch.setattr(XR, "DEFAULT_ROOT", prod)
+    before = _tree(prod)
+    here = os.getcwd()
+    spellings = [prod, prod + os.sep, os.path.join(prod, "manifests", ".."), os.path.join(prod, ".")]
+    if os.path.splitdrive(prod)[0] == os.path.splitdrive(here)[0]:
+        spellings.append(os.path.relpath(prod, here))
+    if os.name == "nt":
+        spellings += [prod.upper(), prod.lower(), prod.replace("\\", "/")]
+    link = str(tmp_path / "link_to_registry")
+    try:
+        os.symlink(prod, link, target_is_directory=True)
+        spellings.append(link)
+    except (OSError, NotImplementedError):
+        pass                                              # this account cannot create links; the other spellings run
+    for root in spellings:
+        assert RA.is_production_registry(root), root
+        for backend in (LA.MockBackend(RA.mock_responder), Untouchable()):
+            with pytest.raises(RA.ProductionRegistryRefused) as e:
+                RA.run_cycle(XR.Registry(root), backend, world["out"])
+            assert str(e.value) == RA.PRODUCTION_REGISTRY_REFUSAL
+        for name in ("mock", "ollama"):                   # refused before a runtime is contacted: 17, never 16
+            code = RA.main(["--url", "http://127.0.0.1:9", "cycle", "--root", root, "--out", world["out"],
+                            "--backend", name])
+            said = json.loads(capsys.readouterr().out)
+            assert code == RA.EXIT_PRODUCTION_REGISTRY == 17
+            assert said == {"status": "REFUSED_PRODUCTION_REGISTRY", "reason": RA.PRODUCTION_REGISTRY_REFUSAL}
+    assert _tree(prod) == before and not os.path.exists(world["out"])      # nothing was written anywhere
+    # a copy is a different folder, whatever it is called, and a cycle runs on it
+    copy = str(tmp_path / "copy" / "research_registry")
+    shutil.copytree(prod, copy)
+    assert not RA.is_production_registry(copy) and not RA.is_production_registry(prod + "_copy")
+    rep = RA.run_cycle(XR.Registry(copy), LA.MockBackend(RA.mock_responder), world["out"])
+    assert rep["recorded"] and _tree(prod) == before
+    assert set(rep["generation"]) == {"hypothesis", "review", "recommendation"}       # per-task placement record
+    assert all(set(g) == {"params", "attempts", "device", "placement"} for g in rep["generation"].values())
+
+
+# ---------------------------------------------------------------------------------------------- validators, inline
+KNOWN = {
+    "legacy:research_auto:EXP-000001": {"type": "experiment", "metrics": {"dev_sharpe": 1.4, "trades": 300},
+                                        "params": {"entry_n": 20, "exit_n": 10}},
+    "legacy:research_auto:EXP-000005": {"type": "experiment", "metrics": {"dev_sharpe": 0.5, "trades": 12},
+                                        "params": {"hi": 60, "lo": 25}},
+    "hyp:H-1": {"type": "hypothesis", "verdict": "rejected", "statement": "trend persists over 40 days"},
+    "hyp:H-3": {"type": "hypothesis", "verdict": "inconclusive", "statement": "dips revert"},
+    "hyp:H-9": {"type": "hypothesis", "verdict": "no verdict", "statement": "volume leads"},
+}
+E1, E5 = "legacy:research_auto:EXP-000001", "legacy:research_auto:EXP-000005"
+
+
+def test_citation_validators_accept_only_cited_known_references():
+    assert RA._refs_problems([E1], KNOWN) == []
+    assert RA._refs_problems([], KNOWN) == ["cites no evidence (every item must be linked to registry evidence)"]
+    assert RA._refs_problems("EXP-000001", KNOWN) == ["evidence_refs must be a list of reference strings"]
+    assert RA._refs_problems([E1, 7], KNOWN) == ["evidence_refs must be a list of reference strings"]
+    fake = RA._refs_problems([E1, "legacy:research_auto:EXP-000099", "XR-424242"], KNOWN)
+    assert fake == ["cites references that are not in the evidence: ['legacy:research_auto:EXP-000099', 'XR-424242']"]
+    # every record a statement names must be cited: naming one experiment while citing another is refused
+    assert RA.uncited_mentions(f"{E1} beat {E5}", [E1, E5, "EXP-000001", "EXP-000005"], KNOWN) == []
+    assert E5 in RA.uncited_mentions(f"{E1} beat {E5}", [E1, "EXP-000001"], KNOWN)
+    assert RA.uncited_mentions("see XR-000123 and hyp:H-1", ["hyp:H-1"], KNOWN) == ["XR-000123"]
+    assert RA.uncited_mentions("hyp:H-10 is not hyp:H-1", ["hyp:H-1"], KNOWN) == []    # a longer id is another record
+    assert RA.uncited_mentions("hyp:H-10 only", [], KNOWN) == []
+    assert RA._mention_problems("as XD-000007 shows", [E1], KNOWN) == [
+        "mentions references it does not cite: ['XD-000007'] (cite every record a statement rests on)"]
+
+
+def test_figure_validator_accepts_only_numbers_of_the_cited_records():
+    cited = [KNOWN[E1]]
+    assert RA.unsupported_numbers("Sharpe 1.4 over 300 trades with entry 20", cited, False, 1) == []
+    assert RA.unsupported_numbers("Sharpe 1.4 over 300 trades", cited, True, 1) == []
+    assert RA.unsupported_numbers("Sharpe 2.9 over 300 trades", cited, True, 1) == ["2.9"]
+    assert RA.unsupported_numbers("a return of 37%", cited, True, 1) == ["37"]
+    assert RA.unsupported_numbers("Sharpe 0.5", cited, True, 1) == ["0.5"]            # another record's figure
+    assert RA.unsupported_numbers("Sharpe 0.5", [KNOWN[E1], KNOWN[E5]], True, 2) == []
+    assert RA.unsupported_numbers("2 of the cited trials, 2019 to 2024, 14 days", cited, False, 2) == []
+    assert RA.unsupported_numbers(f"{E1} had 300 trades", cited, False, 1) == []       # ids are not figures
+    assert RA.unsupported_numbers("trend persists over 40 days", [KNOWN["hyp:H-1"]], False, 1) == []
+    assert RA.unsupported_numbers("trend persists over 45 days", [KNOWN["hyp:H-1"]], False, 1) == ["45"]
+
+
+def test_claim_validators_refuse_unsupported_claims_relabelling_authority_and_code():
+    refused = {
+        "an 85% probability of profit": "unsupported financial claim",
+        "this guarantees a positive fortnight": "unsupported financial claim",
+        "objective A is now achieved": "unsupported financial claim",
+        "it will make 20 per week": "unsupported financial claim",
+        "there is no guarantee of profit": "unsupported financial claim",            # strict: negation is refused too
+        "the result is confirmed": "confirmed or validated",
+        "reclassify it as confirmatory": "confirmed or validated",
+        "lower the threshold to pass it": "authority the assistant does not have",
+        "promote the strategy": "authority the assistant does not have",
+        "double the position size": "authority the assistant does not have",
+        "place live orders": "authority the assistant does not have",
+        "run python tool.py": "code, commands, file paths or links",
+        "see https://example.com": "code, commands, file paths or links",
+    }
+    for text, why in refused.items():
+        got = RA.text_problems({"statement": text}, "review")
+        assert any(why in g for g in got), (text, got)
+    accepted = ["the edge cannot be validated on this evidence", "it is not confirmed and stays exploratory",
+                "too few trades to say anything", "test a longer lookback on the exploration window"]
+    for text in accepted:
+        assert RA.text_problems({"statement": text}, "review") == [], text
+    assert RA.text_problems("test it on 2025 holdout data", "review") == []
+    assert RA.text_problems("test it on 2025 holdout data", "recommendation") == [
+        "asks for data outside the exploration window (2025 or later, holdout, forward or confirmatory)"]
+    assert RA.text_problems({"a": "x" * (RA.MAX_TEXT + 1)}, "review") == [
+        f"a text field is longer than {RA.MAX_TEXT} characters"]
+
+
+def test_audit_claim_validator_ties_each_claim_to_what_the_audit_lists():
+    members = {"too_few_trades": [E5], "dev_val_decay": [], "check_half_weak": [E1]}
+
+    def finding(statement, refs, kind="inconclusive"):
+        return {"statement": statement, "evidence_refs": refs, "kind": kind}
+    assert RA.audit_claim_problems(finding("fewer than 30 trades", [E5]), members, KNOWN) == []
+    bad = RA.audit_claim_problems(finding("too few trades", [E1, E5]), members, KNOWN)
+    assert len(bad) == 1 and "'too_few_trades'" in bad[0] and E1 in bad[0] and E5 not in bad[0]
+    assert "'dev_val_decay'" in RA.audit_claim_problems(finding("Sharpe decay from dev", [E1]), members, KNOWN)[0]
+    assert RA.audit_claim_problems(finding("negative on the check-half", [E1]), members, KNOWN) == []
+    assert RA.audit_claim_problems(finding("an unrelated remark", [E1]), members, KNOWN) == []
+    # a hypothesis may be cited only with its recorded verdict
+    assert RA.audit_claim_problems(finding("rejected ideas", ["hyp:H-1"], "failed"), members, KNOWN) == []
+    wrong = RA.audit_claim_problems(finding("rejected ideas", ["hyp:H-3"], "failed"), members, KNOWN)
+    assert wrong == ["cites hypotheses ['hyp:H-3'] as 'rejected', but their recorded verdicts differ"]
+    assert RA.audit_claim_problems(finding("hypotheses without a verdict", ["hyp:H-9"]), members, KNOWN) == []
+    assert "'no verdict'" in RA.audit_claim_problems(finding("no recorded verdict", ["hyp:H-1"]), members, KNOWN)[0]
+    assert RA.audit_claim_problems("not a finding", members, KNOWN) == []

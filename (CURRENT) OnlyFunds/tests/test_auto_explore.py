@@ -38,6 +38,34 @@ SMALL = {
 }
 
 
+@pytest.mark.parametrize("scope", ["scheduled", "scheduled_child", "practitioner_default"])
+def test_trend_comparison_refuses_other_explorer_modes_before_any_state_write(tmp_path, monkeypatch, scope):
+    scheduled = tmp_path / "scheduled"
+    comparison = tmp_path / "comparison"
+    monkeypatch.setattr(AE, "PRACTITIONER_STATE", str(comparison))
+    monkeypatch.setattr(XR, "DEFAULT_SOURCES", (
+        {"kind": "auto_explore_register", "path": str(scheduled / "register.jsonl")},
+    ))
+    root = {"scheduled": scheduled, "scheduled_child": scheduled / "child",
+            "practitioner_default": comparison}[scope]
+    explorer = AE.Explorer(str(root), device="cpu")
+    with pytest.raises(AE.ExploreError, match="separate from the scheduled|requires --practitioner-trend"):
+        explorer.run_cycle(practitioner_trend=scope != "practitioner_default")
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("practitioner", [False, True])
+def test_trend_comparison_refuses_mixing_existing_trials_before_opening_data(tmp_path, monkeypatch, practitioner):
+    explorer = AE.Explorer(str(tmp_path), device="cpu")
+    family, values = ("breakout", (20, 10, 0)) if practitioner else ("ewmac", (16, 64))
+    explorer.register.append({"kind": "trial", **AE.make_spec(family, values)})
+    before = explorer.register.lines()
+    monkeypatch.setattr(explorer, "_open", lambda: pytest.fail("a mixed cycle opened data"))
+    with pytest.raises(AE.ExploreError, match="outside its fixed comparison|requires --practitioner-trend"):
+        explorer.run_cycle(practitioner_trend=practitioner)
+    assert explorer.register.lines() == before
+
+
 def write_csv(path, seed, start="2018-06-01", end="2025-03-01", poison=False):
     """A seeded random walk in the on-disk CSV format. ``poison`` replaces every bar from 2025 with garbage."""
     rng = np.random.default_rng(seed)
@@ -333,7 +361,7 @@ def test_the_module_imports_nothing_that_trades_connects_or_holds_credentials():
         elif isinstance(node, ast.ImportFrom):
             mods.add(node.module or "")
     allowed = {"__future__", "argparse", "hashlib", "json", "math", "os", "sys", "numpy", "pandas", "portfolio",
-               "core.research_engine.jobs", "core.risk_manager", "core.stats", "torch", "xgboost",
+               "core.indicators", "core.research_engine.jobs", "core.risk_manager", "core.stats", "torch", "xgboost",
                "experiment_registry"}
     assert mods <= allowed, mods - allowed
     for word in ("requests", "urllib", "socket", "ccxt", "trade_execution", "paper_trader", "api_key", "secret",

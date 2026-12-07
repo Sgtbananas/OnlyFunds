@@ -14,7 +14,8 @@ Checks
 3. Run journal: every invocation has an exit code; crashes, non-zero exits, failed experimental steps and
    package-version changes are reported.
 4. Missed runs: every UTC day from the first journal entry to today (after a grace period past 00:30 UTC) has a
-   successful tracker run; the evaluated day does not lag the run date by more than one day.
+   successful tracker run; the evaluated day does not lag the run date by more than one day. A missed day alerts as
+   critical until a second successful run follows it; after that it stays listed in the report as a past gap.
 5. Data quality of the latest snapshot: OHLC present, positive and consistent, no duplicate, out-of-order or
    missing days; a coin fresh in the previous run but now stale or no longer returned is flagged.
 6. Experimental runs reference an existing frozen run, finished "ok" without anomalies, and live outside the
@@ -68,6 +69,23 @@ def _sha(path):
 
 def _canon(d):
     return json.dumps(d, sort_keys=True, separators=(",", ":"), default=str).encode()
+
+
+def acknowledged_missed_days(shadow):
+    """({day: reason}, problem) from the operator's acknowledged_missed_days.json. A missing file acknowledges nothing."""
+    try:
+        with open(os.path.join(shadow, "acknowledged_missed_days.json"), encoding="utf-8") as f:
+            doc = json.load(f)
+        if doc["schema"] != 1 or not isinstance(doc["days"], dict):
+            raise ValueError
+        for day, reason in doc["days"].items():
+            if datetime.strptime(day, "%Y-%m-%d").date().isoformat() != day or not (isinstance(reason, str) and reason.strip()):
+                raise ValueError
+        return dict(doc["days"]), None
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}, "the acknowledged missed-days file is not valid"
 
 
 def _day(ts):
@@ -450,10 +468,22 @@ def check(state_root=None, now=None, pending_entry=None, checkpoint_dir=None):
     done = sorted({d for d in (_day(e.get("started_utc")) for e in entries if e.get("exit_code") == 0) if d})
     if done:
         last_due = (now - SCHEDULE_UTC - GRACE_AFTER_SCHEDULE).date()
+        acknowledged, ack_problem = acknowledged_missed_days(shadow)
+        if ack_problem:
+            bad(f"missed runs: {ack_problem}", "missed:acknowledgement_invalid")
         day = done[0]
         while day <= last_due:
             if day not in done:
-                bad(f"missed runs: no successful tracker run on UTC day {day}", f"missed:{day}")
+                # Only a past gap, with a later successful run, can be acknowledged. It stays on the record as info.
+                later = [d for d in done if d > day]
+                if str(day) in acknowledged and later:
+                    rep.setdefault("acknowledged_missed_days", []).append(str(day))
+                    info(f"missed run acknowledged for UTC day {day}: {acknowledged[str(day)]}")
+                elif len(later) >= 2:     # alerted by the first run after the gap; tracking has since continued
+                    rep.setdefault("past_missed_days", []).append(str(day))
+                    info(f"past gap: no tracker run on UTC day {day}; tracking has resumed")
+                else:
+                    bad(f"missed runs: no successful tracker run on UTC day {day}", f"missed:{day}")
             day += timedelta(days=1)
         rep["last_successful_run_day"] = str(done[-1])
         for e in reversed(entries):

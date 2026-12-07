@@ -65,6 +65,39 @@ def test_missed_day_is_reported(tmp_path):
     assert "missed runs" in _text(tmp_path) and "2026-11-04" in _text(tmp_path)
 
 
+def _acknowledge(tmp_path, days):
+    (tmp_path / "shadow" / "acknowledged_missed_days.json").write_text(json.dumps({"schema": 1, "days": days}))
+
+
+def test_acknowledged_past_gap_stays_on_the_record_without_an_alert(tmp_path):
+    _state(tmp_path, _days("2026-11-03", "2026-11-05"))
+    _acknowledge(tmp_path, {"2026-11-04": "computer was off"})
+    rep = SH.check(str(tmp_path), now=NOW)
+    assert rep["ok"], rep["findings"]
+    assert rep["acknowledged_missed_days"] == ["2026-11-04"]
+    assert any("2026-11-04" in x and "computer was off" in x for x in rep["info"])
+
+
+def test_acknowledgement_covers_only_the_named_day(tmp_path):
+    _state(tmp_path, _days("2026-11-02", "2026-11-05"))
+    _acknowledge(tmp_path, {"2026-11-03": "computer was off"})
+    text = _text(tmp_path)
+    assert "2026-11-04" in text and "2026-11-03" not in text
+
+
+def test_acknowledgement_cannot_hide_the_current_failure(tmp_path):
+    _state(tmp_path, _days("2026-11-03", "2026-11-04"))
+    _acknowledge(tmp_path, {"2026-11-05": "computer was off"})
+    assert "2026-11-05" in _text(tmp_path)
+
+
+def test_invalid_acknowledgement_file_is_critical(tmp_path):
+    _state(tmp_path, _days("2026-11-03", "2026-11-05"))
+    (tmp_path / "shadow" / "acknowledged_missed_days.json").write_text("{bad")
+    text = _text(tmp_path)
+    assert "not valid" in text and "2026-11-04" in text
+
+
 def test_no_run_today_is_reported_only_after_the_grace_period(tmp_path):
     _state(tmp_path, _days("2026-11-03", "2026-11-04"))
     early = SH.check(str(tmp_path), now=datetime(2026, 11, 5, 2, 0, tzinfo=timezone.utc))

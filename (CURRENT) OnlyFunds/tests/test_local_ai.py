@@ -405,8 +405,9 @@ def test_the_adapter_only_talks_http_to_loopback_and_runs_only_nvidia_smi():
             mods |= {a.name for a in node.names}
         elif isinstance(node, ast.ImportFrom):
             mods.add(node.module or "")
-    assert mods <= {"__future__", "ipaddress", "json", "os", "re", "subprocess", "sys", "time", "urllib.error",
-                    "urllib.parse", "urllib.request", "dataclasses", "typing", "core.research_engine.jobs"}, mods
+    assert mods <= {"__future__", "ipaddress", "json", "os", "re", "sys", "time", "urllib.error",
+                    "urllib.parse", "urllib.request", "dataclasses", "typing", "core.research_engine.jobs",
+                    "gpu_lease"}, mods                              # gpu_lease: the one shared GPU lease
     for word in ("ccxt", "trade_execution", "paper_trader", "coinex", "market_intake", "paper_access", "requests",
                  "openai", "anthropic", "huggingface_hub", "socket.create_connection"):
         assert word not in src, word
@@ -416,8 +417,8 @@ def test_the_adapter_only_talks_http_to_loopback_and_runs_only_nvidia_smi():
     assert not builtins & {"eval", "exec", "compile", "__import__"}             # (re.compile is an attribute)
     assert not attrs & {"system", "popen", "Popen", "check_output", "call", "startfile"}
     runs = [c for c in calls if getattr(c.func, "id", None) == "run"]
-    assert len(runs) == 1 and isinstance(runs[0].args[0], ast.BinOp)            # ["nvidia-smi"] + fixed args
-    assert runs[0].args[0].left.elts[0].value == "nvidia-smi"
+    assert runs == [] and "subprocess" not in src       # nvidia-smi is run by the shared lease module, which
+    assert LA._smi.__module__ == "gpu_lease"            # tests/test_gpu_lease.py holds to that one command
     assert "ProxyHandler({})" in src and "loopback_url(url)" in src
 
 

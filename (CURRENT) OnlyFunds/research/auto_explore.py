@@ -3,6 +3,7 @@
 One command runs a whole cycle without supervision:
 
     python research/auto_explore.py [--state-dir DIR] run-cycle [--cycle-key KEY] [--random-trials N] [--device auto|cpu|cuda]
+    python research/auto_explore.py --state-dir DIR run-cycle --practitioner-trend
     python research/auto_explore.py [--state-dir DIR] status | verify
     python research/auto_explore.py --state-dir DIR --universe-file UNIVERSE.json run-cycle     (a wider universe)
     python research/auto_explore.py [--state-dir DIR] amend-gates --dsr-min 0.80 --val-alpha 0.20 --reason TEXT
@@ -96,6 +97,7 @@ for _p in (ROOT, HERE):
         sys.path.insert(0, _p)
 
 import portfolio as PF  # noqa: E402  (the frozen portfolio book, imported unchanged)
+from core.indicators import ema  # noqa: E402
 from core.research_engine.jobs import (GENESIS, OutputExists, atomic_write_json, canonical, digest_line,  # noqa: E402
                                        held_lock, iso, sha256_bytes, utcnow, write_once_bytes)
 from core.risk_manager import RiskLimits, RiskManager  # noqa: E402
@@ -106,6 +108,7 @@ from core.stats import multiple as MT  # noqa: E402
 import experiment_registry as XR  # noqa: E402  (the unified registry: its permits are accepted, nothing else)
 
 SCHEMA = "of2.auto_explore.v1"
+PRACTITIONER_STATE = os.path.join(ROOT, "state", "research_practitioner_trend")
 EXPLORATION_END = "2024-12-31"          # = core.research_engine.datasets.EXPLORATION_END (a test checks it)
 CSV_HEADER = "timestamp,created_at,Open,High,Low,Close,Volume,QuoteVolume,Trades"
 DEV, VAL = ("2019-01-01", "2023-01-01"), ("2023-01-01", "2025-01-01")
@@ -134,6 +137,7 @@ FAMILIES = {
     "ma_cross": (("fast", "slow", "btc"),
                  [(f, s, b) for f in (10, 20, 50) for s in (50, 100, 200) if f < s for b in (0, 1)],
                  {"fast": (5, 60), "slow": (40, 250), "btc": (0, 1)}),
+    "ewmac": (("fast", "slow"), [(16, 64), (32, 128)], {}),  # opt-in long-only adaptation of Carver's rule
     "momentum": (("lookback", "thr_pct", "btc"),
                  [(lb, t, b) for lb in (20, 60, 120) for t in (10, 30) for b in (0, 1)],
                  {"lookback": (10, 180), "thr_pct": (5, 60), "btc": (0, 1)}),
@@ -304,6 +308,10 @@ def rule_signals(family, p, df, btc_ok):
         f, s = c.rolling(p["fast"]).mean(), c.rolling(p["slow"]).mean()
         up = (f > s) & s.notna()
         entry, exit_, filt = up & ~up.shift(1, fill_value=False), (f < s) & s.notna(), p["btc"]
+    elif family == "ewmac":
+        fast, slow = ema(c, p["fast"]), ema(c, p["slow"])
+        up = fast > slow
+        entry, exit_, filt = up & ~up.shift(1, fill_value=False), fast < slow, 0
     elif family == "momentum":
         r = c / c.shift(p["lookback"]) - 1
         above = r > p["thr_pct"] / 100.0
@@ -596,9 +604,14 @@ def make_spec(family, values):
     return {**spec, "spec_hash": sha256_bytes(canonical(spec).encode())}
 
 
-def generate(cycle_key, random_trials, families=None):
+def generate(cycle_key, random_trials, families=None, *, practitioner_trend=False):
     """Base grid first (fixed order), then seeded random draws. Deterministic for a given cycle key."""
-    fams = [f for f in FAMILIES if families is None or f in families]
+    if practitioner_trend:
+        if random_trials:
+            raise ExploreError("the practitioner trend comparison uses three fixed candidates")
+        return [make_spec("breakout", (50, 25, 0)),
+                *(make_spec("ewmac", values) for values in FAMILIES["ewmac"][1])]
+    fams = [f for f in FAMILIES if f != "ewmac" and (families is None or f in families)]
     out, seen = [], set()
 
     def add(spec):
@@ -1231,17 +1244,31 @@ class Explorer:
                     "panel_4h_fingerprint": self._four_hour()[1]["fingerprint"]}
                    if e["family"] in FAMILY_INTERVAL else {}), **result}
 
-    def run_cycle(self, cycle_key=None, random_trials=0, now=None):
+    def run_cycle(self, cycle_key=None, random_trials=0, now=None, *, practitioner_trend=False):
         now = now or utcnow()
         cycle_key = cycle_key or now.strftime("%Y-%m-%d")
+        specs = generate(cycle_key, random_trials, self.families, practitioner_trend=practitioner_trend)
         self._check_root()
+        root = os.path.normcase(os.path.realpath(self.root))
+        if practitioner_trend:
+            scheduled = [os.path.normcase(os.path.realpath(os.path.dirname(XR.resolve(s["path"]))))
+                         for s in XR.DEFAULT_SOURCES if s["kind"] == "auto_explore_register"]
+            if any(root == path or root.startswith(path + os.sep) for path in scheduled):
+                raise ExploreError("the fixed practitioner comparison needs a state folder separate from the scheduled explorer")
+        elif root == os.path.normcase(os.path.realpath(PRACTITIONER_STATE)):
+            raise ExploreError("the practitioner comparison state requires --practitioner-trend")
         os.makedirs(self.root, exist_ok=True)
         with held_lock(os.path.join(self.root, "explore.lock"), 5.0):
-            panel, info, proto_sha = self._open()
             entries = self.register.entries()
-            known = {e["spec_hash"] for e in entries if e["kind"] == "trial"}
-            n = sum(e["kind"] == "trial" for e in entries)
-            new = [s for s in generate(cycle_key, random_trials, self.families) if s["spec_hash"] not in known]
+            trials = [e for e in entries if e["kind"] == "trial"]
+            known = {e["spec_hash"] for e in trials}
+            if practitioner_trend and not known.issubset({s["spec_hash"] for s in specs}):
+                raise ExploreError("the practitioner state contains trials outside its fixed comparison")
+            if not practitioner_trend and any(e["family"] == "ewmac" for e in trials):
+                raise ExploreError("this state contains practitioner trials and requires --practitioner-trend")
+            panel, info, proto_sha = self._open()
+            n = len(trials)
+            new = [s for s in specs if s["spec_hash"] not in known]
             if len(new) > MAX_TRIALS_PER_CYCLE:
                 raise ExploreError(f"{len(new)} new trials exceed the per-cycle budget of {MAX_TRIALS_PER_CYCLE}")
             if any(s["family"] in FAMILY_INTERVAL for s in new):
@@ -1487,6 +1514,7 @@ def main(argv=None):
     rc = sub.add_parser("run-cycle")
     rc.add_argument("--cycle-key", default=None)
     rc.add_argument("--random-trials", type=int, default=0)
+    rc.add_argument("--practitioner-trend", action="store_true", help="compare T50 with fixed 16/64 and 32/128 EMAs")
     sub.add_parser("status")
     sub.add_parser("verify")
     am = sub.add_parser("amend-gates")
@@ -1496,12 +1524,16 @@ def main(argv=None):
     am.add_argument("--by", default="owner instruction in chat")
     a = ap.parse_args(argv)
     try:
-        ex = Explorer(a.state_dir, a.data_dir, device=a.device, universe_file=a.universe_file, engine=a.engine)
+        practitioner_trend = a.cmd == "run-cycle" and a.practitioner_trend
+        state_dir = a.state_dir
+        if practitioner_trend and not state_dir:
+            state_dir = PRACTITIONER_STATE
+        ex = Explorer(state_dir, a.data_dir, device=a.device, universe_file=a.universe_file, engine=a.engine)
         if a.cmd == "amend-gates":
             print(json.dumps(ex.amend_gates(a.dsr_min, a.val_alpha, a.reason, a.by), indent=1, sort_keys=True))
             return EXIT_OK
         if a.cmd == "run-cycle":
-            doc = ex.run_cycle(a.cycle_key, a.random_trials)
+            doc = ex.run_cycle(a.cycle_key, a.random_trials, practitioner_trend=practitioner_trend)
             print(json.dumps({k: v for k, v in doc.items() if k != "table"}, indent=1, sort_keys=True))
             return EXIT_OK
         if a.cmd == "verify":

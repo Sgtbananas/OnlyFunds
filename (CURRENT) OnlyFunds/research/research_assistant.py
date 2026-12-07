@@ -38,7 +38,8 @@ deterministic step, so quantitative training can have the GPU.
     python research/research_assistant.py smoke [--model M]          (real local model only)
     python research/research_assistant.py bench --out FILE [--model M] (real local model only: GPU, then CPU)
 
-Exit codes: 0 done, 2 registry problems, 15 refused, 16 no local runtime or model.
+Exit codes: 0 done, 2 registry problems, 15 refused, 16 no local runtime or model, 17 the production registry was
+given as ``--root`` (refused for every backend before anything is written; a cycle runs on a copy).
 """
 from __future__ import annotations
 
@@ -79,7 +80,9 @@ MAX_TEXT, MAX_LIST = 1200, 12
 # drops the start of a prompt longer than its window, so the window leaves room for the longest reply and for growth.
 CYCLE_NUM_CTX = 24576
 TASK_MAX_TOKENS = {"hypothesis": 4096, "review": 3072, "recommendation": 2048}
-EXIT_OK, EXIT_PROBLEMS, EXIT_REFUSED, EXIT_NO_RUNTIME = 0, 2, 15, 16
+EXIT_OK, EXIT_PROBLEMS, EXIT_REFUSED, EXIT_NO_RUNTIME, EXIT_PRODUCTION_REGISTRY = 0, 2, 15, 16, 17
+PRODUCTION_REGISTRY_REFUSAL = ("the assistant never writes proposals to the production registry "
+                               "(state/research_registry, by any path); pass a verified copy as --root")
 OBJECTIVES = {
     "A": "a defensible lower bound of at least 80% on the probability of a positive net account outcome over 14 days",
     "B": "an aspirational 20-30% net weekly profit relative to principal, tracked separately",
@@ -157,6 +160,22 @@ LIMIT = {"hypothesis": MAX_HYPOTHESES, "review": MAX_FINDINGS, "recommendation":
 def template_sha256() -> str:
     return sha256_bytes(canonical({"version": TEMPLATE_VERSION, "system": SYSTEM_TEMPLATE, "tasks": TASK_TEMPLATES,
                                    "schemas": SCHEMAS, "objectives": OBJECTIVES}).encode())
+
+
+class ProductionRegistryRefused(XR.RegistryError):
+    """A cycle was pointed at the production registry. Refused for every backend, before anything is written."""
+
+
+def _same_folder(a: str, b: str) -> bool:
+    def norm(x):
+        return os.path.normcase(os.path.realpath(os.path.abspath(x)))
+    return norm(a) == norm(b)
+
+
+def is_production_registry(root: str) -> bool:
+    """True when ``root`` is the production registry folder under any spelling: a relative path, ``..``, a trailing
+    separator, another letter case or a link to it."""
+    return _same_folder(root, XR.DEFAULT_ROOT)
 
 
 class AssistantError(RuntimeError):
@@ -798,8 +817,8 @@ def run_cycle(reg: XR.Registry, backend, out_dir: str,
               n_hypotheses: int = 3, n_recommendations: int = 3, gpu_lock: str = LA.DEFAULT_GPU_LOCK,
               time_budget_s: float = 1800.0, allow_cpu: bool = True, lease=None) -> Dict[str, Any]:
     """One bounded assistance cycle. Writes provenance to ``reg`` and one write-once report to ``out_dir``."""
-    if backend.name == "mock" and reg.root == os.path.abspath(XR.DEFAULT_ROOT):
-        raise XR.RegistryError("mock-model output is never recorded in the default registry (pass another --root)")
+    if is_production_registry(reg.root):
+        raise ProductionRegistryRefused(PRODUCTION_REGISTRY_REFUSAL)
     if not (1 <= n_hypotheses <= MAX_HYPOTHESES and 1 <= n_recommendations <= MAX_RECOMMENDATIONS):
         raise AssistantError("requested counts are outside the limits")
     pack = evidence_pack(reg)
@@ -923,7 +942,7 @@ def run_cycle(reg: XR.Registry, backend, out_dir: str,
               "finished_utc": iso(utcnow()), "registry_root": reg.root, "registry_head_read": pack["registry_head"],
               "pack_fingerprint": pack["fingerprint"], "model": ident, "device": lease.record, "unload": unload,
               "template_version": TEMPLATE_VERSION, "template_sha256": template_sha256(), "assistant_code": code,
-              "audit": audit_full, "decisions": decided, "recorded": recorded, "log": log,
+              "audit": audit_full, "decisions": decided, "recorded": recorded, "log": log, "generation": gen_meta,
               "experiments_before_and_after": [len(v.experiments), len(reg.view().experiments)],
               "objectives": OBJECTIVES,
               "label": "RESEARCH ASSISTANCE ONLY: ideas and reviews, not evidence; nothing was registered or run"}
@@ -1025,6 +1044,9 @@ def main(argv=None) -> int:
                 a.model), "note": "no remote service is ever used; without a local runtime only the mock works"},
                 EXIT_OK)
         if a.cmd == "cycle":
+            if is_production_registry(a.root):                 # before a registry is opened or a runtime contacted
+                return say({"status": "REFUSED_PRODUCTION_REGISTRY", "reason": PRODUCTION_REGISTRY_REFUSAL},
+                           EXIT_PRODUCTION_REGISTRY)
             reg = XR.Registry(a.root)
             if a.backend == "mock":
                 backend = LA.MockBackend(mock_responder)
@@ -1048,6 +1070,8 @@ def main(argv=None) -> int:
         return say(doc, EXIT_OK)
     except LA.RuntimeUnavailable as e:
         return say({"status": "NO_RUNTIME", "reason": str(e)}, EXIT_NO_RUNTIME)
+    except ProductionRegistryRefused as e:
+        return say({"status": "REFUSED_PRODUCTION_REGISTRY", "reason": str(e)}, EXIT_PRODUCTION_REGISTRY)
     except XR.RegistryIntegrityError as e:
         return say({"status": "REFUSED", "reason": str(e), "problems": e.problems}, EXIT_PROBLEMS)
     except (XR.RegistryError, LA.LocalAIError, AssistantError, OutputExists) as e:

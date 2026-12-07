@@ -15,7 +15,6 @@ import os
 import sys
 import time
 
-import joblib
 import numpy as np
 import pandas as pd
 
@@ -24,6 +23,7 @@ os.chdir(APP)
 sys.path[:0] = [APP, os.path.join(APP, "research")]
 import ml_lab as L  # noqa: E402
 import ml_round1 as M  # noqa: E402
+import model_card_load as MC  # noqa: E402
 import portfolio as P  # noqa: E402
 import portfolio_pm as PM  # noqa: E402
 import portfolio_variants as PV  # noqa: E402
@@ -74,7 +74,7 @@ kind = L.MODEL_SPECS["M2"][0]
 preds = []
 for year in L.TEST_YEARS:
     tr, te = L.fold_masks(panel["day"], panel["label_end"], year)
-    m = joblib.load(os.path.join(APP, "state", "ml", "models", f"M2_{year}.pkl"))
+    m = MC.load_carded_model(APP, "M2", year, kind, L.MODEL_SPECS["M2"][1], L.FEATURES)  # card-checked bytes only
     x = panel[te].copy()
     x["p_M2"] = L.predict(kind, m, x[L.FEATURES])
     preds.append(x[["pair", "day", "p_M2"]])

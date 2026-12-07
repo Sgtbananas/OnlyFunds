@@ -18,10 +18,11 @@ limit, JSON parsing and a caller-supplied validator (invalid output is retried, 
 CUDA out-of-memory error when allowed, and an explicit ``unload``. Errors are logged with credential-looking text
 removed. The model's text is data: nothing here executes it.
 
-**GPU coordination** (``GpuLease``): one GPU user at a time through a cross-process lock file; checks free VRAM
-(``nvidia-smi``) against the declared need plus a reserve; treats another Python process holding a CUDA context (for
-example the nightly exploration's XGBoost training) as a GPU job in progress; picks ``cuda`` or, when allowed, ``cpu``;
-records the device actually used and the VRAM before and after; and enforces a time budget.
+**GPU coordination** (``GpuLease``, the shared lease of ``gpu_lease`` with this adapter's error types): one GPU user
+at a time through a cross-process lock file; checks free VRAM (``nvidia-smi``) against the declared need plus a
+reserve; treats another Python process holding a CUDA context (for example the nightly exploration's XGBoost training)
+as a GPU job in progress; picks ``cuda`` or, when allowed, ``cpu``; records the device actually used and the VRAM
+before and after; and enforces a time budget. Research training takes the same lease.
 
 **What actually ran** (recorded per request): ``OllamaBackend.placement`` reads ``/api/ps`` after each generation, so
 the provenance says where the weights really were (all on the GPU, all on the CPU, or split) and the context the
@@ -41,7 +42,6 @@ import ipaddress
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 import urllib.error
@@ -52,17 +52,19 @@ from typing import Any, Callable, Dict, List, Optional
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.dirname(HERE)
-if APP not in sys.path:
-    sys.path.insert(0, APP)
+for _p in (APP, HERE):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from core.research_engine.jobs import instance_lock, iso, sha256_bytes, utcnow  # noqa: E402
+import gpu_lease as _GL  # noqa: E402
+from core.research_engine.jobs import iso, sha256_bytes, utcnow  # noqa: E402
+from gpu_lease import (DEFAULT_GPU_LOCK, VRAM_RESERVE_MIB, _smi, compute_processes,  # noqa: E402,F401
+                       gpu_status)                                 # one shared lease: re-exported unchanged
 
 DEFAULT_URL = "http://127.0.0.1:11434"
 DEFAULT_MODEL = "qwen3.5:4b"
-DEFAULT_GPU_LOCK = os.path.join(APP, "state", "gpu", "gpu.lock")
 LLM_VRAM_NEED_MIB = 4800            # measured 13 Nov 2026 (qwen3.5:4b, Ollama 0.40.16): 4,559 MiB above idle at the
                                     # assistant's 24,576-token context (4,279 at 16,384), plus a margin
-VRAM_RESERVE_MIB = 1024             # left for the desktop and other applications
 VERIFIED_MODELS = {
     "qwen3.5:4b": {"source": "https://ollama.com/library/qwen3.5:4b",
                    "weights": "https://huggingface.co/Qwen/Qwen3.5-4B",
@@ -103,7 +105,7 @@ class InvalidOutput(LocalAIError):
         super().__init__("model output refused: " + "; ".join(self.errors[:5]))
 
 
-class GpuBusy(LocalAIError):
+class GpuBusy(LocalAIError, _GL.GpuBusy):
     pass
 
 
@@ -338,107 +340,17 @@ def describe_placement(size: Any, size_vram: Any, context_length: Any = None) ->
 DEVICE_OF_PLACEMENT = {"gpu": "cuda", "cpu": "cpu", "split": "split (GPU and CPU)"}
 
 
-def _smi(args: List[str], run=subprocess.run) -> Optional[str]:
-    try:
-        r = run(["nvidia-smi"] + args, capture_output=True, text=True, timeout=15)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return r.stdout if r.returncode == 0 else None
-
-
-def gpu_status(run=subprocess.run) -> Optional[Dict[str, Any]]:
-    out = _smi(["--query-gpu=name,memory.total,memory.used,memory.free,driver_version",
-                "--format=csv,noheader,nounits"], run)
-    if not out or not out.strip():
-        return None
-    parts = [x.strip() for x in out.strip().splitlines()[0].split(",")]
-    try:
-        return {"name": parts[0], "total_mib": int(float(parts[1])), "used_mib": int(float(parts[2])),
-                "free_mib": int(float(parts[3])), "driver": parts[4]}
-    except (IndexError, ValueError):
-        return None
-
-
-def compute_processes(run=subprocess.run) -> List[Dict[str, Any]]:
-    out = _smi(["--query-compute-apps=pid,process_name", "--format=csv,noheader"], run) or ""
-    procs = []
-    for line in out.splitlines():
-        bits = [x.strip() for x in line.split(",", 1)]
-        if len(bits) == 2 and bits[0].isdigit():
-            procs.append({"pid": int(bits[0]), "name": bits[1]})
-    return procs
-
-
-class GpuLease:
-    """Exclusive, budgeted use of the GPU for one bounded job. ``device`` says what was actually granted."""
+class GpuLease(_GL.GpuLease):
+    """The shared GPU lease, with this adapter's error types and the model's measured VRAM need as the default."""
+    busy_error = GpuBusy
+    timeout_error = InferenceTimeout
 
     def __init__(self, lock_path: str = DEFAULT_GPU_LOCK, need_mib: int = LLM_VRAM_NEED_MIB,
                  reserve_mib: int = VRAM_RESERVE_MIB, time_budget_s: float = 1800.0, allow_cpu: bool = True,
-                 lock_wait_s: float = 2.0, status_fn=gpu_status, procs_fn=compute_processes):
-        self.lock_path, self.need, self.reserve = lock_path, int(need_mib), int(reserve_mib)
-        self.time_budget_s, self.allow_cpu, self.lock_wait_s = float(time_budget_s), allow_cpu, lock_wait_s
-        self.status_fn, self.procs_fn = status_fn, procs_fn
-        self.record: Dict[str, Any] = {}
-        self._lock = None
-        self._deadline = 0.0
-
-    def __enter__(self) -> "GpuLease":
-        lock = instance_lock(self.lock_path)
-        end = time.monotonic() + self.lock_wait_s
-        while not lock.acquire():
-            if time.monotonic() >= end:
-                raise GpuBusy(f"another GPU job holds {self.lock_path}")
-            time.sleep(0.05)
-        self._lock = lock
-        try:
-            self._decide()
-        except BaseException:
-            lock.release()
-            self._lock = None
-            raise
-        self._deadline = time.monotonic() + self.time_budget_s
-        return self
-
-    def _decide(self) -> None:
-        st = self.status_fn()
-        others = [p for p in self.procs_fn() if p["pid"] != os.getpid()
-                  and re.search(r"(?i)python[w]?(\.exe)?$", p["name"])]
-        rec = {"acquired_utc": iso(utcnow()), "lock": self.lock_path, "need_mib": self.need,
-               "reserve_mib": self.reserve, "gpu": st, "other_cuda_python_processes": others,
-               "time_budget_s": self.time_budget_s}
-        if st is None:
-            reason = "no NVIDIA GPU or nvidia-smi found"
-        elif others:
-            reason = f"another Python process holds a CUDA context ({others[0]['pid']}): a GPU job is running"
-        elif st["free_mib"] - self.reserve < self.need:
-            reason = f"free VRAM {st['free_mib']} MiB minus reserve {self.reserve} is below the need {self.need}"
-        else:
-            reason = ""
-        if not reason:
-            rec.update(device="cuda", reason="enough free VRAM and no other GPU job")
-        elif self.allow_cpu:
-            rec.update(device="cpu", reason="CPU instead of the GPU: " + reason)
-        else:
-            raise GpuBusy(reason)
-        self.record = rec
-
-    @property
-    def device(self) -> str:
-        return self.record.get("device", "cpu")
-
-    def remaining_s(self) -> float:
-        return self._deadline - time.monotonic()
-
-    def check_time(self) -> None:
-        if self.remaining_s() <= 0:
-            raise InferenceTimeout(f"the GPU lease's time budget of {self.time_budget_s}s is spent")
-
-    def __exit__(self, *exc) -> None:
-        st = self.status_fn()
-        self.record.update(released_utc=iso(utcnow()), gpu_after=st)
-        if self._lock is not None:
-            self._lock.release()
-            self._lock = None
+                 lock_wait_s: float = 2.0, status_fn=gpu_status, procs_fn=compute_processes, **stricter):
+        super().__init__(lock_path, need_mib=need_mib, reserve_mib=reserve_mib, time_budget_s=time_budget_s,
+                         allow_cpu=allow_cpu, lock_wait_s=lock_wait_s, status_fn=status_fn, procs_fn=procs_fn,
+                         **stricter)
 
 
 class NoLease:
