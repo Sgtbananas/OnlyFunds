@@ -5,6 +5,8 @@ import os
 import subprocess
 import sys
 
+from types import SimpleNamespace
+
 import pytest
 import requests
 
@@ -23,12 +25,10 @@ def fake_exchange(tmp_path, monkeypatch):
     monkeypatch.setenv("OF2_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(requests.Session, "request",
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("network used")))
-    monkeypatch.setattr(cx.CoinExClient, "get_markets", lambda self, refresh=False, ttl=600: {})
-    monkeypatch.setattr(cx.CoinExClient, "get_ticker",
-                        lambda self, m: {"last": str(DATA[m]["Close"].iloc[-1])})
-    monkeypatch.setattr(cx.CoinExClient, "get_klines",
-                        lambda self, m, interval="5m", limit=500, **k: DATA[m].tail(limit).reset_index(drop=True))
-    core_data._client = None
+    monkeypatch.setattr(core_data, "_client", SimpleNamespace(
+        get_markets=lambda refresh=False, ttl=600: {},
+        get_ticker=lambda m: {"last": str(DATA[m]["Close"].iloc[-1])},
+        get_klines=lambda m, interval="5m", limit=500, **k: DATA[m].tail(limit).reset_index(drop=True)))
     # CoinEx is retired (core.venues), so the runners refuse to start. Here the exchange is faked in-process, so
     # the fake stands in for an active venue and the runners' other rules stay under test. The real refusal is
     # tested in tests/test_venue_retirement.py.

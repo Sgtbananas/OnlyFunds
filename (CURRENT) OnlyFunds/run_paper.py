@@ -1,4 +1,4 @@
-"""Headless paper trading loop (simulated orders on live CoinEx data).
+"""Headless paper trading loop (simulated orders on NonKYC public market data).
 
 CoinEx is retired from active venue options (core.venues) and no substitute venue is selected, so this
 runner refuses to start (exit code 4) with the reason. It opens no ledger and creates no exchange client.
@@ -19,6 +19,7 @@ a lock file stops both writing at the same time. Stop with Ctrl+C.
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import logging
 import os
 import sys
@@ -27,8 +28,8 @@ import time
 APP_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_ROOT)
 
-from core import venues  # noqa: E402
-from core.core_data import get_client  # noqa: E402
+from core import model_integrity, venues  # noqa: E402
+from core.core_data import fetch_klines, get_client, venue_min_notional  # noqa: E402
 from core.paper_trader import LedgerBusy, LedgerCorrupt, LedgerModeMismatch, PaperTrader  # noqa: E402
 from core.ml_filter import load_bundle  # noqa: E402
 from core.strategy_approval import (APPROVED, EXPERIMENTAL, paper_state_dir, resolve_ml_bundle,  # noqa: E402
@@ -68,8 +69,9 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     assert LIVE_TRADING_LOCKED, "run_paper.py only supports paper trading"
+    venue = venues.PAPER_DATA_VENUE
     try:
-        venues.require_active(venues.CORE_DATA_VENUE, "paper trading (run_paper.py)")
+        venues.require_active(venue, "paper trading (run_paper.py)")
     except venues.VenueUnavailable as exc:
         logging.critical("%s Paper trading was not started; no ledger was opened.", venues.refusal_line(exc))
         return venues.EXIT_VENUE_UNAVAILABLE
@@ -87,29 +89,40 @@ def main(argv=None) -> int:
     logging.info("Strategy '%s' validation status: %s. %s", settings.strategy, status.label, status.summary)
     if settings.mode == EXPERIMENTAL:
         logging.warning("EXPERIMENTAL paper account: entries from unvalidated strategies; results are kept in %s "
-                        "and are not evidence of an edge", paper_state_dir(STATE_DIR, EXPERIMENTAL))
+                        "and are not evidence of an edge", paper_state_dir(venues.paper_root(STATE_DIR), EXPERIMENTAL))
     else:
         logging.info("Validated-only paper account: entries need an approval from validation; open positions "
                      "are always managed")
     pairs = args.pairs or cfg.trading_pairs
     every = args.every or int(cfg.trading.get("paper_refresh_seconds", 60))
-    client = get_client()
+    client = get_client(venue)
     try:
         markets = client.get_markets()
     except Exception as exc:
         logging.warning("market metadata unavailable (%s); precision checks use defaults", exc)
         markets = None
+    settings.risk.min_notional = venue_min_notional(settings.risk.min_notional, pairs, client=client, venue=venue)
     executor = PaperExecutor(settings.fee_rate, settings.slippage_pct, markets=markets,
                              min_notional=settings.risk.min_notional)
     want_ml = bool(settings.use_ml)
-    ml = resolve_ml_bundle(settings.mode, want_ml, lambda: load_bundle(os.path.join(STATE_DIR, "ml_filter.pkl")))
+    model_path = os.path.join(STATE_DIR, "ml_filter.pkl")
+    ml = resolve_ml_bundle(settings.mode, want_ml,
+                           lambda: load_bundle(model_path) if model_integrity.verified(model_path) else None)
     if want_ml:   # same rule as the Streamlit app
         (logging.info if ml.status == "validated" else logging.warning)("ML filter: %s", ml.reason)
     settings.use_ml, bundle = ml.use_ml, ml.bundle
+    ledger_dir = paper_state_dir(venues.paper_root(STATE_DIR, venue), settings.mode)
+    try:                                  # this process keeps one venue until it is restarted
+        venues.claim_ledger(ledger_dir, venue)
+    except venues.VenueUnavailable as exc:
+        logging.critical("%s Paper trading was not started.", venues.refusal_line(exc))
+        return venues.EXIT_VENUE_UNAVAILABLE
+    logging.info("Market data venue: %s", venues.venue_label(venue))
     try:
-        trader = PaperTrader(settings, paper_state_dir(STATE_DIR, settings.mode),
+        trader = PaperTrader(settings, ledger_dir,
+                             data_fn=partial(fetch_klines, client=client, venue=venue),
                              price_fn=lambda p: float(client.get_ticker(p)["last"]), executor=executor,
-                             ml_bundle=bundle)
+                             ml_bundle=bundle, quote_fn=getattr(client, "get_quote", None))
     except (LedgerCorrupt, LedgerModeMismatch) as exc:
         logging.critical("%s. Stopping.", exc)
         return 1

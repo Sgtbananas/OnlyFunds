@@ -2,6 +2,7 @@ from __future__ import annotations
 # core/atr_tuner.py
 
 import os
+from core import model_integrity
 import joblib
 import numpy as np
 import pandas as pd
@@ -74,13 +75,14 @@ def train_atr_tuner(
 
     os.makedirs(os.path.dirname(model_path), exist_ok=True)
     joblib.dump(model, model_path)
+    model_integrity.record(model_path)
     print(f"[atr_tuner] Model saved to {model_path}")
     return model
 
 
 def load_atr_tuner(model_path: str = MODEL_PATH) -> RandomForestRegressor | None:
     """Load a previously trained ATR‐tuner model, or None if missing."""
-    if os.path.exists(model_path):
+    if os.path.exists(model_path) and model_integrity.verified(model_path, model_integrity.ATR_TUNER_CLASSES):
         return joblib.load(model_path)
     return None
 

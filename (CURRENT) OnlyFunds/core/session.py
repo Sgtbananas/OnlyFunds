@@ -46,6 +46,49 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def process_create_time(pid: int) -> Optional[float]:
+    """When a process started (Unix seconds), or None if that cannot be read."""
+    try:
+        import psutil
+        return float(psutil.Process(int(pid)).create_time())
+    except ImportError:
+        pass
+    except Exception:
+        return None
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.GetProcessTimes.argtypes = (wintypes.HANDLE, *([ctypes.POINTER(wintypes.FILETIME)] * 4))
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = k32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return None
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not k32.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+                return None
+            ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+            return ticks / 10_000_000 - 11_644_473_600
+        finally:
+            k32.CloseHandle(handle)
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def session_process_alive(start: Dict[str, Any]) -> bool:
+    """Whether the process recorded by a session is still that process (Windows reuses process ids)."""
+    pid = start.get("pid")
+    if not pid or not pid_alive(int(pid)):
+        return False
+    recorded, current = start.get("process_created"), process_create_time(int(pid))
+    return recorded is None or current is None or abs(float(recorded) - current) < 2.0
+
+
 def new_session_id() -> str:
     return utcnow().strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
 
@@ -102,7 +145,7 @@ class ForwardSession:
         configure_logging(os.path.join(self.sdir, "session.log"))
         start = {
             "session_id": self.session_id, "start_utc": self.now_fn().isoformat(timespec="seconds"),
-            "pid": os.getpid(), "host": socket.gethostname(), "platform": platform.platform(),
+            "pid": os.getpid(), "process_created": process_create_time(os.getpid()), "host": socket.gethostname(), "platform": platform.platform(),
             "git": git_state(), "environment": environment(),
             "config_fingerprint": sha256_json({"files": file_hashes(FORWARD_FILES + ["config/config.yaml"]),
                                                "settings": self.settings_dict}),
@@ -129,7 +172,7 @@ class ForwardSession:
             if any(os.path.exists(os.path.join(d, f)) for f in ("session_end.json", "session_end_recovered.json")):
                 continue
             start = read_json(os.path.join(d, "session_start.json"))
-            if start.get("pid") and pid_alive(int(start["pid"])):   # includes our own pid: never two sessions at once
+            if session_process_alive(start):                        # includes our own pid: never two sessions at once
                 raise RuntimeError(f"session {sid} (pid {start['pid']}) is still running; refusing a second session "
                                    "on the same deployment")
             hb_path = os.path.join(d, "heartbeat.json")

@@ -82,7 +82,7 @@ class ShadowTracker:
             pos = Position(pair=pair, qty=1.0, entry_price=item["entry"], entry_time=item["recorded_utc"], entry_fee=0.0,
                            atr_at_entry=item["atr"], stop_loss=item["stop"], take_profit=item["tp"],
                            trail_mult=self.rules.trail_atr_mult if self.rules.use_trailing else 0.0,
-                           highest=item.get("highest", item["entry"]),
+                           highest=item.get("highest", item["entry"]), bars_held=int(item.get("bars_held", 0)),
                            trailing_stop=item.get("trailing", max(0.0, item["entry"] - self.rules.trail_atr_mult * item["atr"])
                                                   if self.rules.use_trailing else 0.0))
             after = candles[candles["created_at"] > item.get("last_ms", item["candle_ms"])]
@@ -90,15 +90,20 @@ class ShadowTracker:
             outcome = None
             for _, bar in after.iterrows():
                 item["bars"] += 1
-                reason, raw = check_exit(pos, bar["Open"], bar["High"], bar["Low"], self.rules)
                 item["last_ms"] = int(bar["created_at"])
+                if item.get("time_stop_pending"):       # a time stop exits at the next bar's open, as in the book
+                    outcome = ("time_stop", apply_slippage(float(bar["Open"]), "sell", self.slip))
+                    break
+                reason, raw = check_exit(pos, bar["Open"], bar["High"], bar["Low"], self.rules)
                 if reason and raw is not None:
                     outcome = (reason, apply_slippage(raw, "sell", self.stop_slip if reason in STOP_REASONS else self.slip))
                     break
+                if reason == "time_stop":
+                    item["time_stop_pending"] = True
                 if item["bars"] >= self.max_bars:
                     outcome = ("expired", apply_slippage(float(bar["Close"]), "sell", self.slip))
                     break
-            item["highest"], item["trailing"] = pos.highest, pos.trailing_stop
+            item["highest"], item["trailing"], item["bars_held"] = pos.highest, pos.trailing_stop, pos.bars_held
             if outcome:
                 reason, px = outcome
                 net = px * (1 - self.fee) - item["entry"] * (1 + self.fee)
@@ -222,7 +227,11 @@ class ForwardPaperEngine:
                     out["errors"].append(f"{pair}: {type(exc).__name__}: {exc}")
                     logger.exception("forward observation failed for %s", pair)
             self.shadow.save()
-        out["trader"] = self.trader.step(self.symbols)   # holds its own ledger lock
+        try:
+            out["trader"] = self.trader.step(self.symbols)   # holds its own ledger lock
+        finally:                                             # rejected signals from this step must survive a stop
+            with ledger_lock(self.state_path):
+                self.shadow.save()
         with ledger_lock(self.state_path):
             self.state["steps"] += 1
             self.state["last_step_utc"] = out["time"]

@@ -13,7 +13,6 @@ for reference instead of deleted. Nothing in `main.py`, `run_paper.py` or
 | `market_maker.py` | Blocking loop with `time.sleep`; would place real orders when `dry_run=False`. |
 | `scalper.py` | Async loop calling functions that don't exist in the app. |
 | `grid_trader.py`, `strategy_grid.py` | Grid strategies, never integrated with risk or execution. |
-| `ws_feed.py` | CoinEx **v1** websocket protocol (`depth.subscribe`); v2 uses a different endpoint and auth. |
 | `walkforward_optuna.py` | Called `run_backtest` / `add_indicators` with signatures that never existed. Replaced by `core/autotune.py`. |
 | `atr_tuner.py` | Crashed on import on Python 3.9 (`X | None` annotations); no labelled training data source existed. Import fixed, still unintegrated. |
 | `autotune_checker.py` | Parsed log lines ("Entered LONG at …") that no code ever wrote. |

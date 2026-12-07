@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import pandas as pd  # noqa: E402
 
+from core import model_integrity  # noqa: E402
 from core import validation as V  # noqa: E402
 from core.history import DEFAULT_UNIVERSE, load_dataset  # noqa: E402
 from utils.config import APP_ROOT, build_settings, load_config  # noqa: E402
@@ -119,6 +120,7 @@ def stage_devval(a):
                 import joblib
                 os.makedirs(OUT_DIR, exist_ok=True)
                 joblib.dump(bundle, os.path.join(OUT_DIR, f"ml_{strat}.pkl"))
+                model_integrity.record(os.path.join(OUT_DIR, f"ml_{strat}.pkl"))
         except ValueError as exc:
             ml_note = f"ML not trainable: {exc}"
         frozen["candidates"][strat] = {"fixed": None, "tuned_dev_val": final_params, "walk_forward_pass": wf_ok,
@@ -162,7 +164,10 @@ def stage_test(a):
             variants = [("fixed", None, None), ("tuned", c["tuned_dev_val"], None)]
             if c["ml_carry"]:
                 import joblib
-                variants.append(("fixed+ML", None, joblib.load(os.path.join(OUT_DIR, f"ml_{strat}.pkl"))))
+                model_path = os.path.join(OUT_DIR, f"ml_{strat}.pkl")
+                if not model_integrity.verified(model_path):
+                    raise SystemExit(f"{model_path} failed its integrity check and was not loaded.")
+                variants.append(("fixed+ML", None, joblib.load(model_path)))
             for vname, params, bundle in variants:
                 if vname == "tuned" and not params:
                     continue

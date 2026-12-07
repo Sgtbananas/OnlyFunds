@@ -115,6 +115,25 @@ def test_stale_quote_is_never_returned_as_current():
         lm.quote("BTCUSDT")
 
 
+def test_future_quote_is_refreshed_and_never_returned(monkeypatch):
+    now_ms = 100_000
+    monkeypatch.setattr(L, "utc_now_ms", lambda: now_ms)
+    symbol = "BTCUSDT"
+    lm = L.LiveMarket([symbol], "1h", client=client([
+        Resp({"bidPrice": "99", "askPrice": "101", "bidQty": "1", "askQty": "1"}),
+    ]))
+    future = L.MarketSnapshot("binance-ws", symbol, now_ms + 3_500_000, 98, 102, 1, 1)
+    lm.quotes[symbol] = future
+    refreshed = lm.quote(symbol)
+    assert refreshed.received_ms == now_ms
+    assert refreshed.bid == 99
+    assert lm.quote(symbol) is refreshed
+
+    monkeypatch.setattr(lm, "snapshot", lambda *args, **kwargs: future)
+    with pytest.raises(L.StaleDataError, match="in the future"):
+        lm.quote(symbol)
+
+
 # ------------------------------------------------------------------ candle buffer
 def cand(t, **kw):
     d = {"created_at": t, "Open": 100, "High": 101, "Low": 99, "Close": 100.5, "Volume": 1}

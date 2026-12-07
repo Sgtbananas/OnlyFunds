@@ -10,6 +10,7 @@ import subprocess
 import sys
 import textwrap
 
+import pandas as pd
 import pytest
 import requests
 
@@ -40,7 +41,6 @@ def _load_by_path(name, rel):
 
 
 historical = _load_by_path("historical", "data/historical/historical.py")
-ws_feed = _load_by_path("ws_feed", "legacy/ws_feed.py")
 walkforward_optuna = _load_by_path("walkforward_optuna", "legacy/walkforward_optuna.py")
 
 PRELUDE = textwrap.dedent(f"""
@@ -214,19 +214,8 @@ def test_volatile_pair_scan_raises_instead_of_silently_returning_nothing(no_exch
         helpers.get_volatile_pairs()
 
 
-def test_legacy_websocket_feed_refuses_before_connecting(no_exchange, monkeypatch):
-    if ws_feed is None:
-        pytest.skip("websockets not installed")
-    started = []
-    monkeypatch.setattr(ws_feed.threading, "Thread", lambda *a, **k: started.append(1))
-    feed = ws_feed.CoinExWsFeed(["BTCUSDT"])
-    with pytest.raises(venues.VenueRetired):
-        feed.start()
-    assert started == [] and feed._running is False
-    with pytest.raises(venues.VenueRetired):
-        ws_feed.start_ws_feed(["BTCUSDT"])
-    assert ws_feed.ws_feed is None or ws_feed.ws_feed._running is False
-    ws_feed.ws_feed = None
+def test_legacy_coinex_websocket_feed_is_gone():
+    assert not os.path.exists(os.path.join(APP, "legacy", "ws_feed.py"))
 
 
 def test_these_tests_leave_the_real_fetch_function_bound():
@@ -257,13 +246,8 @@ def test_a_saved_venue_selection_cannot_be_stored_or_used(tmp_path):
 
 
 # ============================================================================ inventory
-# Paths that still reach CoinEx for new activity. Each needs a separate approval to change (see the report).
-BLOCKED = {
-    "main.py": "S1a path: the app's market data, pair universe and 'Test CoinEx connection' button",
-    "core/paper_trader.py": "S1a path: PaperTrader's default data source is core_data.fetch_klines",
-    "core/core_data.py": "the app (main.py) and its tests (tests/test_app.py), both S1a paths, depend on it",
-    "core/coinex_client.py": "protected (provenance implementation file; frozen modules import from it)",
-}
+# These reach market data only through core_data.get_client(), which refuses while no venue is active.
+ROUTED = {"main.py", "core/paper_trader.py", "core/core_data.py", "core/coinex_client.py"}
 USE = re.compile(r"\bfetch_klines\(|\bget_client\(|CoinExClient\(|top_usdt_markets\(|COINEX_WS_URL\b")
 
 
@@ -276,7 +260,7 @@ def test_every_other_coinex_data_path_is_gated():
             if not fn.endswith(".py"):
                 continue
             rel = fn if rel_dir == "." else f"{rel_dir}/{fn}"
-            if rel in BLOCKED:
+            if rel in ROUTED:
                 continue
             src = open(os.path.join(d, fn), encoding="utf-8", errors="replace").read()
             if USE.search(src) and "venues.require_active(" not in src:
@@ -284,12 +268,32 @@ def test_every_other_coinex_data_path_is_gated():
     assert ungated == []
 
 
-def test_the_blocked_paths_are_unchanged_by_this_batch():
-    """Documents, rather than hides, what still uses CoinEx: these files keep their CoinEx path."""
-    for rel in BLOCKED:
-        src = open(os.path.join(APP, rel), encoding="utf-8").read()
-        assert "venues.require_active(" not in src, rel
-    assert "Test CoinEx connection" in open(os.path.join(APP, "main.py"), encoding="utf-8").read()
+def test_no_app_code_can_create_the_coinex_client(no_exchange):
+    makers = []
+    for d, dirs, files in os.walk(APP):
+        dirs[:] = [x for x in dirs if x not in ("tests", "state", "logs", "docs", "__pycache__", ".git")]
+        for fn in files:
+            if fn.endswith(".py") and fn != "coinex_client.py":
+                if "CoinExClient(" in open(os.path.join(d, fn), encoding="utf-8", errors="replace").read():
+                    makers.append(fn)
+    assert makers == []
+    with pytest.raises(venues.VenueRetired):
+        core_data.get_client()
+    assert "Test CoinEx connection" not in open(os.path.join(APP, "main.py"), encoding="utf-8").read()
+
+
+def test_market_data_without_a_venue_uses_saved_candles_or_refuses(tmp_path, monkeypatch):
+    monkeypatch.setenv("OF2_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(requests.Session, "request",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("network used")))
+    monkeypatch.setattr(core_data, "_client", None)
+    with pytest.raises(venues.VenueRetired):
+        core_data.fetch_klines("BTCUSDT", "1h", 10)
+    core_data.save_data(pd.DataFrame({"created_at": [1, 2], "Close": [10.0, 11.0]}), "BTCUSDT", "1h")
+    got = core_data.fetch_klines("BTCUSDT", "1h", 10)
+    assert got.attrs["source"] == "cache" and len(got) == 2
+    with pytest.raises(venues.VenueRetired):
+        core_data.fetch_klines("BTCUSDT", "1h", 10, use_cache_fallback=False)
 
 
 def test_live_trading_is_still_locked():

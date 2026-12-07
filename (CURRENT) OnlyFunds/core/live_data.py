@@ -239,6 +239,8 @@ class CandleBuffer:
         self.rows: List[Dict[str, Any]] = []
         self.stats = {"accepted": 0, "duplicates": 0, "rejected": 0, "gaps": 0, "missing_candles": 0}
         self.pending_gaps: List[tuple] = []   # (start_ms, end_ms) to backfill from the exchange
+        self.lock = threading.RLock()         # the WebSocket thread and the REST refresh share this buffer
+        self._times: set = set()              # open times held in ``rows``
 
     @staticmethod
     def valid(c: Dict[str, Any]) -> bool:
@@ -249,22 +251,30 @@ class CandleBuffer:
         return min(o, h, l, cl) > 0 and v >= 0 and h >= max(o, cl, l) and l <= min(o, cl, h)
 
     def add(self, c: Dict[str, Any]) -> str:
+        with self.lock:
+            return self._add(c)
+
+    def _trim(self) -> None:
+        if len(self.rows) > self.maxlen:
+            self._times.difference_update(r["created_at"] for r in self.rows[:-self.maxlen])
+            self.rows = self.rows[-self.maxlen:]
+
+    def _add(self, c: Dict[str, Any]) -> str:
         if not self.valid(c) or int(c["created_at"]) % self.step_ms != 0:
             self.stats["rejected"] += 1
             return "rejected"
         t = int(c["created_at"])
+        if t in self._times:
+            self.stats["duplicates"] += 1
+            return "duplicate"
         if self.rows:
             last = self.rows[-1]["created_at"]
-            if t == last:
-                self.stats["duplicates"] += 1
-                return "duplicate"
             if t < last:
-                if any(r["created_at"] == t for r in self.rows):
-                    self.stats["duplicates"] += 1
-                    return "duplicate"
                 self.rows.append(self._norm(c))   # a backfilled candle filling a known gap
+                self._times.add(t)
                 self.rows.sort(key=lambda r: r["created_at"])
                 self.stats["accepted"] += 1
+                self._trim()
                 return "backfilled"
             if t - last > self.step_ms:
                 missing = (t - last) // self.step_ms - 1
@@ -272,9 +282,9 @@ class CandleBuffer:
                 self.stats["missing_candles"] += int(missing)
                 self.pending_gaps.append((last + self.step_ms, t))
         self.rows.append(self._norm(c))
+        self._times.add(t)
         self.stats["accepted"] += 1
-        if len(self.rows) > self.maxlen:
-            self.rows = self.rows[-self.maxlen:]
+        self._trim()
         return "accepted"
 
     @staticmethod
@@ -290,13 +300,16 @@ class CandleBuffer:
             self.add(rec)
 
     def missing_in_last(self, n: int) -> int:
-        t = [r["created_at"] for r in self.rows[-n:]]
+        with self.lock:
+            t = [r["created_at"] for r in self.rows[-n:]]
         return int(sum(max(0, (b - a) // self.step_ms - 1) for a, b in zip(t, t[1:])))
 
     def to_frame(self) -> pd.DataFrame:
-        if not self.rows:
+        with self.lock:
+            rows = list(self.rows)
+        if not rows:
             return pd.DataFrame(columns=COLUMNS)
-        df = pd.DataFrame(self.rows)
+        df = pd.DataFrame(rows)
         df["timestamp"] = pd.to_datetime(df["created_at"], unit="ms", utc=True)
         return df[COLUMNS].reset_index(drop=True)
 
@@ -341,17 +354,27 @@ class LiveMarket:
         buf = self.buffers[symbol]
         df = self.client.klines(symbol, self.interval, limit=min(self.history, 1000))
         buf.extend_frame(df)
-        while buf.pending_gaps:
-            start, end = buf.pending_gaps.pop(0)
+        with buf.lock:
+            gaps = list(buf.pending_gaps)
+        for gap in gaps:
+            start, end = gap
             cursor = start
-            while cursor < end:                      # long outages: page through the whole gap
-                got = self.client.klines_range(symbol, self.interval, cursor, end)
-                self.health["rest_backfills"] += 1
-                if got.empty:
-                    break                            # exchange has no candles there: stays missing (not fabricated)
-                buf.extend_frame(got)
-                self.health["recovered_candles"] = self.health.get("recovered_candles", 0) + len(got)
-                cursor = int(got["created_at"].iloc[-1]) + buf.step_ms
+            try:
+                while cursor < end:                  # long outages: page through the whole gap
+                    got = self.client.klines_range(symbol, self.interval, cursor, end)
+                    self.health["rest_backfills"] += 1
+                    if got.empty:
+                        break                        # exchange has no candles there: stays missing (not fabricated)
+                    buf.extend_frame(got)
+                    self.health["recovered_candles"] = self.health.get("recovered_candles", 0) + len(got)
+                    cursor = int(got["created_at"].iloc[-1]) + buf.step_ms
+            except FeedError as exc:                 # keep the gap: the next refresh tries it again
+                self.health["backfill_failures"] = self.health.get("backfill_failures", 0) + 1
+                logger.warning("backfill failed for %s (%s); will retry", symbol, exc)
+                break
+            with buf.lock:
+                if gap in buf.pending_gaps:
+                    buf.pending_gaps.remove(gap)
         return buf.to_frame()
 
     def completed_klines(self, symbol: str, interval: Optional[str] = None, limit: Optional[int] = None) -> pd.DataFrame:
@@ -364,7 +387,7 @@ class LiveMarket:
 
     def snapshot(self, symbol: str, with_depth: bool = True) -> MarketSnapshot:
         ws_q = self.quotes.get(symbol)
-        if ws_q is not None and ws_q.age_s() <= self.max_quote_age_s and not with_depth:
+        if ws_q is not None and not with_depth and 0 <= ws_q.age_s() <= self.max_quote_age_s:
             return ws_q
         snap = take_snapshot(self.client, symbol, with_depth)
         self.quotes[symbol] = snap
@@ -373,9 +396,12 @@ class LiveMarket:
     def quote(self, symbol: str) -> MarketSnapshot:
         """Current best bid/ask; raises StaleDataError rather than returning an old price."""
         snap = self.snapshot(symbol, with_depth=False)
-        if snap.age_s() > self.max_quote_age_s:
+        age = snap.age_s()
+        if not 0 <= age <= self.max_quote_age_s:
             self.health["stale_quotes"] += 1
-            raise StaleDataError(f"{symbol} quote is {snap.age_s():.1f}s old")
+            if age < 0:
+                raise StaleDataError(f"{symbol} quote is {-age:.1f}s in the future")
+            raise StaleDataError(f"{symbol} quote is {age:.1f}s old")
         return snap
 
     def _on_ws(self, kind: str, payload: Dict[str, Any]) -> None:
