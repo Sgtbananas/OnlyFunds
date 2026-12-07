@@ -13,7 +13,8 @@ Only the input contract (``core.paper_contract``: pinned-input checks and the st
 **Two kinds of check** (each result says which):
 - ``provenance``: hashes, links, times and records only (journal chain and files, anchor, lock, sources, registration,
   approval, the intake's once-only holdout opening, labels). These prove *what* was recorded and *when*; they do
-  not recompute any result.
+  not recompute any result. The plan's events must also stand in the journal in the order LOCKED, REGISTERED,
+  APPROVED, EVALUATED (by journal line, so equal timestamps prove nothing); otherwise no HOLDOUT file is opened.
 - ``recalculation``: the verifier rebuilds the result from the pinned inputs: the WARMUP and HOLDOUT bars read
   straight from the intake's segment files (each re-hashed, the series fingerprints re-derived), the per-pair costs,
   the warm-up screen, G3, the VOID_DATA decision, both arms' series and metrics, the primary test, the secondary
@@ -326,7 +327,8 @@ def _event_files(n: int, e: Dict[str, Any]) -> Tuple[List[str], Dict[str, str]]:
 def replay(state_dir: str) -> Dict[str, Any]:
     """Every event of the access state with its files re-hashed. All ids and names are validated for the whole
     journal before the first artifact is read; every read is bounded and confined to the state folder.
-    Duplicates are kept (and later rejected)."""
+    Duplicates are kept (and later rejected). Each event keeps its place in the journal (``seq``, the line number
+    in the hash chain): the order of a plan's events is judged by that sequence, never by their timestamps alone."""
     root = scan_tree(check_root(MI._check_state_dir(state_dir), "access state"), "access state")
     try:
         entries = _chain(safe_read(root, ["journal.jsonl"], MAX_READ))
@@ -346,7 +348,7 @@ def replay(state_dir: str) -> Dict[str, Any]:
             raise PC.Refusal("STATE_INTEGRITY", f"journal line {n} ({e['event']}) failed its check ({ex})")
         if e["event"] != "REJECTED":
             events.setdefault(e["plan_sha256"], {}).setdefault(e["event"], []).append(
-                {"event": e, "files": files, "time": parse_iso(e["time"])})
+                {"event": e, "files": files, "time": parse_iso(e["time"]), "seq": n})   # seq: its journal line
     return events
 
 
@@ -679,6 +681,22 @@ def _effective(p, held, start) -> Dict[str, Any]:
 
 
 # ===================================================================================== the checks
+LIFECYCLE = ("LOCKED", "REGISTERED", "APPROVED", "EVALUATED")
+
+
+def lifecycle_order(ev: Dict[str, List[Dict[str, Any]]]) -> List[str]:
+    """Problems with the journal order of one plan's events. Every LOCKED line must come before every REGISTERED
+    line, which must come before every APPROVED line, which must come before every EVALUATED line. Judged by the
+    journal sequence alone, so equal timestamps cannot hide an event recorded out of order."""
+    seqs = [(kind, sorted(x["seq"] for x in ev.get(kind, []))) for kind in LIFECYCLE]
+    seqs = [(kind, s) for kind, s in seqs if s]
+    if all(a[1][-1] < b[1][0] for a, b in zip(seqs, seqs[1:])):
+        return []
+    where = ", ".join(f"{kind} at line {'/'.join(str(n) for n in s)}" for kind, s in seqs)
+    return [f"the journal records this plan's events out of order ({where}): LOCKED, REGISTERED, APPROVED and "
+            f"EVALUATED must follow one another in the journal, whatever their timestamps"]
+
+
 def _one(ev: Dict[str, List[Dict[str, Any]]], kind: str, problems: List[str]) -> Optional[Dict[str, Any]]:
     got = ev.get(kind, [])
     if len(got) != 1:
@@ -701,6 +719,7 @@ def _verify(state_dir, plan_sha, anchor, intake_state, calibration_state) -> Tup
         C["state"].append(f"the access state holds {len(events)} plans; exactly one is allowed")
     lk_e, rg_e = _one(ev, "LOCKED", C["state"]), _one(ev, "REGISTERED", C["state"])
     ap_e, ev_e = _one(ev, "APPROVED", C["approval"]), _one(ev, "EVALUATED", C["evaluation_record"])
+    C["state"] += lifecycle_order(ev)               # a state problem stops before any WARMUP or HOLDOUT segment read
     if lk_e is None or rg_e is None or ev_e is None:
         C["state"].append("the plan is not locked, registered and evaluated in this state")
         return C, info

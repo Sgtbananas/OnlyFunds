@@ -33,17 +33,53 @@ def test_dataset_purge_gap():
     assert len(Xtr) <= int(2000 * 0.7) - 48
 
 
+def test_dataset_uses_one_cutoff_for_staggered_pairs(monkeypatch):
+    early = synthetic_ohlcv(200)
+    late = synthetic_ohlcv(200)
+    late["created_at"] += 125 * 300_000
+
+    def signals(frame, **kwargs):
+        return frame.assign(ATR=1, entry=True)
+
+    def features(frame):
+        return frame[["created_at"]]
+
+    def labels(frame, *args):
+        return pd.Series(1.0, index=frame.index)
+
+    monkeypatch.setattr(ml_filter, "generate_signals", signals)
+    monkeypatch.setattr(ml_filter, "build_features", features)
+    monkeypatch.setattr(ml_filter, "triple_barrier_labels", labels)
+    monkeypatch.setattr(ml_filter, "barrier_outcomes", labels)
+    xtr, _, xva, _ = ml_filter.build_dataset({"early": early, "late": late}, ExitRules(), horizon=8)
+    assert xtr["created_at"].max() + 8 * 300_000 < xva["created_at"].min()
+    assert int(xva["created_at"].min()) == int(late["created_at"].iloc[102])
+
+    with pytest.raises(ValueError, match="strictly increasing"):
+        ml_filter.build_dataset({"late": late.iloc[::-1]}, ExitRules(), horizon=8)
+
+
 def test_ml_does_not_claim_edge_on_random_walk(tmp_path):
     frames = {f"P{i}": synthetic_ohlcv(3000, seed=100 + i, cycle=0) for i in range(3)}
     bundle = ml_filter.train_filter(frames, save_path=str(tmp_path / "m.pkl"))
     rep = bundle["report"]
     assert rep["validation_samples"] > 30
+    assert type(rep["candidates_only"]) is bool
     assert rep["useful"] is False, f"random-walk data must not show an edge: {rep}"
     loaded = ml_filter.load_bundle(str(tmp_path / "m.pkl"))
     assert loaded["report"] == rep
     sig = ml_filter.generate_signals(frames["P0"])
     p = ml_filter.predict_proba(loaded, sig)
     assert p.dropna().between(0, 1).all() and len(p) == len(sig)
+
+
+def test_opportunity_effect_accounts_for_missed_winners_and_avoided_losses():
+    assert ml_filter.opportunity_effect([2.0, -1.0, 3.0, -0.5, 0.0], [True, True, False, False, False]) == {
+        "opportunities": 5, "accepted": 2, "missed_net_winners": 1, "avoided_net_losers": 1,
+        "rejected_break_even": 1, "sum_r_unfiltered": 3.5, "sum_r_accepted": 1.0,
+    }
+    with pytest.raises(ValueError, match="aligned, finite"):
+        ml_filter.opportunity_effect([float("nan")], [False])
 
 
 def test_ml_too_little_data():

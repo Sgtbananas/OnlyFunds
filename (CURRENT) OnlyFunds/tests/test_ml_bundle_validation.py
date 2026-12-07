@@ -554,6 +554,8 @@ def _ml_tab_run(app_env, experimental, saved=None, loader=None, monkeypatch=None
     if saved is not None:
         os.makedirs(os.path.join(app_env, "state"), exist_ok=True)
         joblib.dump(saved, os.path.join(app_env, "state", "ml_filter.pkl"))
+        from core import model_integrity
+        model_integrity.record(os.path.join(app_env, "state", "ml_filter.pkl"))   # as the app does after training
     if loader is not None:
         monkeypatch.setattr(ml_filter, "load_bundle", loader)
     at = AppTest.from_file(os.path.join(APP_ROOT, "main.py"), default_timeout=300)

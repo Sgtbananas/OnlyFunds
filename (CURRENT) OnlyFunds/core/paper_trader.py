@@ -56,6 +56,7 @@ logger = logging.getLogger(__name__)
 LEDGER_VERSION = 1
 MAX_DECISIONS = 3000
 MAX_EQUITY_POINTS = 5000
+ENTRY_BAR_FULL_RANGE = 0.10   # an entry in the first 10% of a bar is treated as exposed to its whole range
 LOCK_STALE_SECONDS = 300
 
 
@@ -136,35 +137,106 @@ def _touch(path: str) -> None:
         pass
 
 
+class _OSLock:
+    """Exclusive, non-blocking OS lock on ``path`` (never deleted). The OS releases it when the holder's handle
+    closes, including when the process dies, so ownership never depends on file age or the clock. Per handle:
+    two threads of one process exclude each other too (``msvcrt.locking`` on Windows, ``flock`` on POSIX)."""
+
+    def __init__(self, path: str):
+        self.path, self.fh = path, None
+
+    def acquire(self) -> bool:
+        fh = open(self.path, "a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return False
+        self.fh = fh
+        return True
+
+    def release(self) -> None:
+        if self.fh is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.fh.seek(0)
+                msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            self.fh.close()
+            self.fh = None
+
+
+def _marker_pid(lock: str) -> Optional[int]:
+    """The pid written in a legacy ``.lock`` marker, 0 when it is empty or unreadable, None when it is absent."""
+    try:
+        with open(lock, encoding="utf-8") as f:
+            text = f.read().strip()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return 0
+    try:
+        return int(text or 0)
+    except ValueError:
+        return 0
+
+
 @contextmanager
 def ledger_lock(path: str, stale_after: Optional[float] = None):
-    """Cross-process lock so the UI and ``run_paper.py`` never write the ledger at once."""
+    """Cross-process lock so the UI and ``run_paper.py`` never write the ledger at once.
+
+    Ownership is the OS lock on ``<ledger>.oslock``: it cannot be taken from a live holder however slow it is or
+    however the clock moves, and it is freed by the OS if the holder crashes. While holding it, the legacy
+    ``<ledger>.lock`` marker (written by older versions of this code) is still honoured: a marker naming another
+    LIVE process means busy (never removed by age); one naming a dead process is removed; an empty or unreadable
+    marker (an old writer that crashed before writing its pid) is removed only when older than ``stale_after``.
+    The marker is then rewritten with our pid so older writers stay out, and on exit only OUR marker is removed.
+    """
     lock = path + ".lock"
     stale_after = LOCK_STALE_SECONDS if stale_after is None else stale_after
     os.makedirs(os.path.dirname(lock) or ".", exist_ok=True)
+    owner = _OSLock(path + ".oslock")
+    if not owner.acquire():
+        raise LedgerBusy("paper ledger is being updated by another process")
     try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except (FileExistsError, PermissionError):
-        # PermissionError: on Windows a lock file that is being deleted can't be re-created yet.
+        pid = _marker_pid(lock)
+        if pid is not None:                              # a legacy writer's marker (no new-style holder can exist)
+            if pid == 0:
+                try:
+                    old_enough = time.time() - os.path.getmtime(lock) > stale_after
+                except (FileNotFoundError, PermissionError):
+                    raise LedgerBusy("paper ledger lock changed hands; try again")
+                if not old_enough:
+                    raise LedgerBusy("paper ledger is being updated by another process")
+            elif pid != os.getpid() and pid_alive(pid):
+                raise LedgerBusy("paper ledger is being updated by another process")
+            _release_lock(lock)                          # dead (or long-abandoned empty) legacy marker
         try:
-            age = time.time() - os.path.getmtime(lock)
-        except (FileNotFoundError, PermissionError):
-            # The holder released the lock between our two calls: just report busy, never crash.
-            raise LedgerBusy("paper ledger lock changed hands; try again")
-        if age > stale_after or _lock_holder_dead(lock):  # crashed holder: recover immediately
-            try:
-                os.remove(lock)  # holder crashed
-                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except (FileExistsError, FileNotFoundError, PermissionError):
-                raise LedgerBusy("paper ledger lock was taken over by another process")
-        else:
-            raise LedgerBusy("paper ledger is being updated by another process")
-    try:
-        os.write(fd, str(os.getpid()).encode())
-        os.close(fd)
-        yield
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except (FileExistsError, PermissionError):
+            raise LedgerBusy("paper ledger lock was taken by an older writer; try again")
+        try:
+            os.write(fd, str(os.getpid()).encode())
+        finally:
+            os.close(fd)
+        try:
+            yield
+        finally:
+            if _marker_pid(lock) == os.getpid():         # cleanup removes only the marker we wrote
+                _release_lock(lock)
     finally:
-        _release_lock(lock)
+        owner.release()
 
 
 @dataclass
@@ -236,6 +308,8 @@ def new_ledger(initial_capital: float, mode: str = APPROVED) -> Dict[str, Any]:
         "initial_capital": float(initial_capital),
         "cash": float(initial_capital), "positions": {}, "pending_exits": {}, "trades": [], "decisions": [],
         "failed_orders": [], "equity_history": [], "last_bar": {}, "last_prices": {},
+        "pending_entry_quotes": {},  # pair -> candle awaiting a fresh execution price
+        "pending_entry_records": {},  # pair -> shadow record for that candle, journalled if the recovery fails
         "price_info": {},   # pair -> {time, source} of the last fresh price
         "unpriced": {},     # open positions without a fresh price at the last step: pair -> {since, reason}
         "day": now.date().isoformat(), "day_start_equity": float(initial_capital),
@@ -299,6 +373,7 @@ class PaperTrader:
         self._price_problem: Dict[str, str] = {}
         self._fresh: set = set()
         self._entry_block = ""
+        self._buy_depth: Dict[str, float] = {}   # quoted size at the best ask, when the feed gives it
         self.ledger = self._load()
         self.executor.remember(self.ledger.get("client_ids", []))
         self.rotation.load(self.ledger.get("rotation"))
@@ -361,13 +436,40 @@ class PaperTrader:
         overflow, self.ledger[key] = rows[:-keep], rows[-keep:]
         path = os.path.join(os.path.dirname(self.ledger_path), "archive", f"{key}.jsonl")
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        offsets = self.ledger.setdefault("archive_offsets", {})
+        committed = offsets.get(key)
+        if committed is not None and os.path.exists(path) and os.path.getsize(path) > committed:
+            # A crash after the last append and before the ledger save: those rows are still in this ledger.
+            with open(path, "r+b") as f:
+                f.truncate(committed)
+        if key == "equity_history":
+            self._fold_archived_equity(path, overflow)
         with open(path, "a", encoding="utf-8") as f:
             for r in overflow:
                 f.write(json.dumps(r, default=str) + "\n")
             f.flush()
             os.fsync(f.fileno())
+        offsets[key] = os.path.getsize(path)
         self.ledger.setdefault("archived_counts", {})
         self.ledger["archived_counts"][key] = self.ledger["archived_counts"].get(key, 0) + len(overflow)
+
+    def _fold_archived_equity(self, path: str, overflow: List[Dict[str, Any]]) -> None:
+        """Keep the peak and worst drawdown of archived equity, so metrics never forget an old drawdown."""
+        stats = self.ledger.get("archived_equity")
+        rows = list(overflow)
+        if stats is None:
+            stats = {"peak": None, "max_drawdown_pct": 0.0}
+            if os.path.exists(path):     # a ledger archived before these statistics existed
+                with open(path, encoding="utf-8") as f:
+                    rows = [json.loads(line) for line in f if line.strip()] + rows
+        for row in rows:
+            value = row.get("equity")
+            if not valid_price(value):
+                continue
+            stats["peak"] = max(float(value), stats["peak"] or 0.0)
+            stats["max_drawdown_pct"] = max(stats["max_drawdown_pct"],
+                                            (stats["peak"] - float(value)) / stats["peak"] * 100)
+        self.ledger["archived_equity"] = stats
 
     def save(self) -> None:
         led = self.ledger
@@ -385,6 +487,10 @@ class PaperTrader:
                 hold = self._load().get("entry_hold") or self.ledger.get("entry_hold")
             except LedgerCorrupt:
                 hold = self.ledger.get("entry_hold")
+            archive = os.path.join(os.path.dirname(self.ledger_path), "archive")
+            if os.path.isdir(archive):             # kept as evidence, but never folded into the new account
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+                os.replace(archive, f"{archive}_reset_{stamp}")
             self.ledger = new_ledger(initial_capital or self.settings.initial_capital, self.settings.mode)
             if hold:
                 self.ledger["entry_hold"] = hold
@@ -457,11 +563,33 @@ class PaperTrader:
         logger.info("paper %s %s: %s", pair, action, reason)
         return rec
 
+    def _shadow_missed(self, pair: str, rec: Optional[Dict[str, Any]], reason: str) -> None:
+        """Send an entry signal lost to a quote outage to ``on_rejected`` (the docstring promises every entry
+        signal not taken reaches it). ``rec`` is the record saved when the outage began."""
+        if rec is None:   # only a ledger written before pending records were kept
+            logger.warning("paper %s: missed entry signal could not be shadow-recorded (%s; no saved record)",
+                           pair, reason)
+            return
+        if self.on_rejected is not None:
+            self.on_rejected({**rec, "action": "DATA_STALE", "reason": reason})
+
+    def _release_unselected_recoveries(self, selected: List[str]) -> None:
+        """A pair removed from the selection can never finish its quote recovery: journal the missed signal once."""
+        pending, records = self.ledger["pending_entry_quotes"], self.ledger["pending_entry_records"]
+        for pair in [p for p in set(pending) | set(records) if p not in selected]:
+            pending.pop(pair, None)
+            self._shadow_missed(pair, records.pop(pair, None), "entry quote recovery cancelled: pair no longer selected")
+
     def _roll_day(self) -> None:
         today = self.now_fn().date().isoformat()
         if self.ledger["day"] != today:
             self.ledger["day"] = today
-            self.ledger["day_start_equity"] = self.equity()
+            prices = dict(self.ledger["last_prices"])   # the new day's baseline uses current prices where available
+            for pair in self.ledger["positions"]:
+                ref, _, _, source, _ = self._live_quote(pair)
+                if source is not None:
+                    prices[pair] = ref
+            self.ledger["day_start_equity"] = self.equity(prices)
 
     # ------------------------------------------------------------ orders
     def _sell(self, pos: Position, ref_price: float, reason: str) -> Dict[str, Any]:
@@ -530,14 +658,18 @@ class PaperTrader:
         fee = self.executor.fee_for(pair)
         stop = ref_price - rules.stop_atr_mult * atr
         info = self.executor.markets.get(pair)
-        size = self.risk.position_size(self.equity(), self.ledger["cash"], ref_price, stop,
+        volume_cap = (self.settings.max_volume_participation * bar_volume
+                      if self.settings.max_volume_participation and bar_volume is not None
+                      and bar_volume == bar_volume else None)
+        caps = [c for c in (volume_cap, self._buy_depth.get(pair)) if c is not None]
+        # The fill pays the executor's slippage, which the frozen sizing rule's cash cap does not include.
+        spendable = self.ledger["cash"] / (1 + self.executor.slippage_pct)
+        size = self.risk.position_size(self.equity(), spendable, ref_price, stop,
                                        self.open_exposure(), fee,
                                        min_amount=info.min_amount if info else 0.0,
                                        amount_precision=info.base_precision if info else None,
                                        stop_slippage_pct=self.settings.stop_slippage_pct,
-                                       max_qty=(self.settings.max_volume_participation * bar_volume
-                                                if self.settings.max_volume_participation and bar_volume is not None
-                                                and bar_volume == bar_volume else None))
+                                       max_qty=min(caps) if caps else None)
         meta = dict(signal=float(row["signal"]), confidence=float(row["confidence"]),
                     regime=str(row["regime"]), strategy=str(row["strategy"]), price=ref_price)
         if not size.ok:
@@ -590,6 +722,7 @@ class PaperTrader:
         if hold:
             self._entry_block = f"{self._entry_block}; {hold}" if self._entry_block else hold
         selected = list(pairs)
+        self._release_unselected_recoveries(selected)
         held = list(self.ledger["positions"])
         # Open positions first, selected or not: exits never depend on the pair selection, and no entry is
         # decided until every open position has been checked for a fresh price.
@@ -667,8 +800,14 @@ class PaperTrader:
                 mid = (bid + ask) / 2
                 if not valid_price(mid):
                     raise ValueError(f"invalid quote midpoint {mid}")
+                depth = getattr(q, "max_buy_qty", None)
+                if depth is None:
+                    self._buy_depth.pop(pair, None)
+                else:
+                    self._buy_depth[pair] = float(depth)
                 return mid, bid, ask, "quote", ""
             except Exception as exc:
+                self._buy_depth.pop(pair, None)
                 return None, None, None, None, f"no fresh quote ({type(exc).__name__}: {exc})"
         if self.price_fn is not None:
             try:
@@ -755,21 +894,27 @@ class PaperTrader:
                 return decisions
             entry_ms = int(pd.Timestamp(pos.entry_time).value // 10**6)
             step_ms = INTERVAL_SECONDS.get(s.interval, 300) * 1000
-            # Every completed bar not yet processed that was open at or after the entry, including
-            # the bar the entry happened in (its pre-entry open is replaced by the entry price).
+            # Every completed bar not yet processed that was open at or after the entry. An entry near the bar's open
+            # is exposed to that whole bar. After a late entry, only the fill and the close are known to follow it.
             new_bars = df[(df["created_at"] > (prev_ms or 0)) & (df["created_at"] + step_ms > entry_ms)] \
                 if "created_at" in df.columns else df.tail(0)
             for _, bar in new_bars.iterrows():
-                bar_open = pos.entry_price if bar["created_at"] < entry_ms else bar["Open"]
-                reason, raw = check_exit(pos, bar_open, bar["High"], bar["Low"], s.exit_rules)
+                if bar["created_at"] < entry_ms and entry_ms - bar["created_at"] > ENTRY_BAR_FULL_RANGE * step_ms:
+                    bar_open, bar_high, bar_low = (pos.entry_price, max(pos.entry_price, bar["Close"]),
+                                                   min(pos.entry_price, bar["Close"]))
+                elif bar["created_at"] < entry_ms:
+                    bar_open, bar_high, bar_low = pos.entry_price, bar["High"], bar["Low"]
+                else:
+                    bar_open, bar_high, bar_low = bar["Open"], bar["High"], bar["Low"]
+                reason, raw = check_exit(pos, bar_open, bar_high, bar_low, s.exit_rules)
                 if reason:
                     self._store_position(pos)
                     self.ledger["last_bar"][pair] = last_ms
-                    if raw is None and not fresh:   # exit at market, but there is no trustworthy market price
+                    if not fresh:   # no trustworthy market price: the exit waits for one, at whatever it then is
                         self.ledger["pending_exits"][pair] = reason
                         return decisions
                     # We are executing now: never assume a better price than the current market.
-                    px = raw if not fresh else (ref_sell if raw is None else min(raw, ref_sell))
+                    px = ref_sell if raw is None else min(raw, ref_sell)
                     decisions.append(self._sell(pos, px, reason))
                     return decisions
             self._store_position(pos)
@@ -787,9 +932,21 @@ class PaperTrader:
                                               price=ref, regime=str(last["regime"])))
             return decisions
 
-        if not new_bar:
+        pending = self.ledger["pending_entry_quotes"]
+        pending_recs = self.ledger["pending_entry_records"]
+        retrying = not new_bar and last_ms == prev_ms and pending.get(pair) == last_ms
+        if not (new_bar or retrying):
             return decisions
+        held = pending_recs.pop(pair, None)   # shadow record of the signal awaiting a quote, if any
+        if pair in pending and pending[pair] != last_ms:
+            # A newer candle replaced an entry signal that never got a usable quote: journal it once.
+            self._shadow_missed(pair, held, "entry quote recovery superseded by a newer candle")
+            held = None
         self.ledger["last_bar"][pair] = last_ms
+        step_ms = INTERVAL_SECONDS.get(s.interval, 300) * 1000
+        age_ms = int(self.now_fn().timestamp() * 1000) - (last_ms + step_ms)
+        retry_window_open = "created_at" in df.columns and 0 <= age_ms < step_ms
+        pending.pop(pair, None)
         meta = dict(signal=float(last["signal"]), confidence=float(last["confidence"]),
                     regime=str(last["regime"]), strategy=str(last["strategy"]), price=ref,
                     candle_ms=last_ms, atr=float(last["ATR"]) if last["ATR"] == last["ATR"] else None,
@@ -802,6 +959,16 @@ class PaperTrader:
                 self.on_rejected({**rec, "interval": s.interval, "ref_buy": ref_buy})
             return [rec]
 
+        def missed_rec(reason: str) -> Dict[str, Any]:
+            # Shadow payload for a signal that has no executable quote. The tracker prices it from the candle
+            # reference, as for any other quote failure; it stays counterfactual and never touches paper PnL.
+            return {"time": self.now_fn().isoformat(), "pair": pair, "action": "DATA_STALE", "reason": reason,
+                    "mode": self.settings.mode, **meta, "interval": s.interval, "ref_buy": ref}
+
+        if retrying and not retry_window_open:
+            out = self._decide(pair, "DATA_STALE", "entry quote recovery expired", **meta)
+            self._shadow_missed(pair, held or missed_rec(""), "entry quote recovery expired")
+            return [out]
         if self._is_stale(last_ms, s.interval):
             return reject("DATA_STALE", f"latest candle too old (source: {df.attrs.get('source', 'unknown')}); "
                                         "no new entries")
@@ -811,7 +978,17 @@ class PaperTrader:
                                       "indicators unreliable, no new entries")
         if not is_opportunity:
             return [self._decide(pair, "WAIT", "no entry signal", **meta)]
+        in_trading_window = not s.trading_window.get("enabled") or within_trading_hours(
+            {"trading_windows": s.trading_window}, self.now_fn()
+        )
         if quote_problem:
+            if retry_window_open and in_trading_window:
+                pending[pair] = last_ms
+                reason = f"{quote_problem}; awaiting a fresh quote"
+                pending_recs[pair] = held or missed_rec(reason)   # keep the first failure's record
+                if retrying:
+                    return decisions
+                return [self._decide(pair, "DATA_STALE", reason, **meta)]
             return reject("DATA_STALE", quote_problem)
         if getattr(self, "_entry_block", ""):
             return reject("BLOCKED", self._entry_block)
@@ -819,8 +996,7 @@ class PaperTrader:
             allowed, why = self.entry_gate(pair, last, df)
             if not allowed:
                 return reject("REJECTED", why)
-        if s.trading_window.get("enabled") and not within_trading_hours({"trading_windows": s.trading_window},
-                                                                         self.now_fn()):
+        if not in_trading_window:
             return reject("SKIP", "outside configured trading window")
         if self.rotation.is_benched(meta["strategy"], self.now_fn()):
             return reject("SKIP", f"strategy {meta['strategy']} benched by rotation")
@@ -836,8 +1012,10 @@ class PaperTrader:
         ok, why = self.risk.can_open(pair, list(self.ledger["positions"]), self.equity(),
                                      self.ledger["day_start_equity"], self.ledger["peak_equity"])
         if ok:
+            spread = (ask - bid) / ask if ask and bid else 0.0   # a round trip buys the ask and sells the bid
             ok, why = self.risk.costs_acceptable(ref_buy, ref_buy - s.exit_rules.stop_atr_mult * float(last["ATR"]),
-                                                 self.executor.fee_for(pair), s.slippage_pct, s.stop_slippage_pct)
+                                                 self.executor.fee_for(pair), s.slippage_pct + spread,
+                                                 s.stop_slippage_pct)
         if not ok:
             return reject("BLOCKED", why)
         ceiling = self._ceiling_block()   # only reachable when settings allow more than the hard ceiling
@@ -945,9 +1123,13 @@ class PaperTrader:
         else:
             out.update({"realised_pnl": 0.0, "win_rate_pct": 0.0, "avg_return_pct": 0.0, "fees_paid": 0.0})
         hist = pd.DataFrame(self.ledger["equity_history"])
+        archived = self.ledger.get("archived_equity") or {}
+        worst = float(archived.get("max_drawdown_pct", 0.0))
         if len(hist):
             curve = hist["equity"].astype(float)
-            out["max_drawdown_pct"] = float(((curve.cummax() - curve) / curve.cummax()).max() * 100)
-        else:
-            out["max_drawdown_pct"] = 0.0
+            peaks = curve.cummax()
+            if archived.get("peak"):
+                peaks = peaks.clip(lower=float(archived["peak"]))
+            worst = max(worst, float(((peaks - curve) / peaks).max() * 100))
+        out["max_drawdown_pct"] = worst
         return out

@@ -1,6 +1,7 @@
 """Paper trading tests: simulated clock, synthetic candles, network blocked."""
 import os
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -87,6 +88,83 @@ def test_one_decision_per_bar(tmp_path):
     again = t.step(["SYN"])  # same bar, nothing new
     assert len(first) == 1 and first[0]["action"] in ("WAIT", "BUY", "SKIP", "BLOCKED")
     assert all(d["action"] not in ("BUY", "WAIT") for d in again)
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_transient_quote_failure_retries_only_the_current_signal(tmp_path, expired):
+    market = Market(start_bar=426)
+
+    def down(pair):
+        raise ConnectionError("temporary quote outage")
+
+    first = make(tmp_path, market)
+    first.quote_fn = down
+    rejected = []
+    first.on_rejected = rejected.append
+    assert [d["action"] for d in first.step(["SYN"])] == ["DATA_STALE"]
+    assert first.step(["SYN"]) == []
+    assert rejected == []
+    assert first.ledger["pending_entry_quotes"]["SYN"] == first.ledger["last_bar"]["SYN"]
+
+    restored = make(tmp_path, market)
+    restored.quote_fn = lambda pair: SimpleNamespace(
+        bid=market.price(pair) * 0.999, ask=market.price(pair) * 1.001
+    )
+    restored.on_rejected = rejected.append
+    if expired:
+        restored.now_fn = lambda: market.now() + timedelta(minutes=5)
+    outcome = restored.step(["SYN"])
+    assert [d["action"] for d in outcome] == ["DATA_STALE" if expired else "BUY"]
+    assert restored.ledger["pending_entry_quotes"] == {}
+    assert restored.ledger["pending_entry_records"] == {}
+    assert len(restored.ledger["positions"]) == (0 if expired else 1)
+    assert not any(d["action"] == "BUY" for d in restored.step(["SYN"]))
+    # An expired recovery is a missed entry signal: shadow-journalled exactly once, priced from the candle
+    # reference of the original failure (no quote was ever executable). A recovered entry is not.
+    if expired:
+        assert len(rejected) == 1
+        rec = rejected[0]
+        assert rec["reason"] == "entry quote recovery expired"
+        assert rec["candle_ms"] == restored.ledger["last_bar"]["SYN"]
+        assert rec["ref_buy"] == rec["price"] and rec["ask"] is None and rec["atr"] > 0
+    else:
+        assert rejected == []
+
+
+def test_superseded_quote_recovery_is_shadow_recorded_once(tmp_path):
+    market = Market(start_bar=426)
+    trader = make(tmp_path, market)
+
+    def down(pair):
+        raise ConnectionError("temporary quote outage")
+
+    trader.quote_fn = down
+    rejected = []
+    trader.on_rejected = rejected.append
+    trader.step(["SYN"])
+    old_bar = trader.ledger["last_bar"]["SYN"]
+    assert trader.ledger["pending_entry_records"]["SYN"]["candle_ms"] == old_bar
+    market.i += 1
+    trader.quote_fn = lambda pair: SimpleNamespace(bid=market.price(pair) * 0.999, ask=market.price(pair) * 1.001)
+    trader.step(["SYN"])
+    superseded = [r for r in rejected if r["reason"] == "entry quote recovery superseded by a newer candle"]
+    assert len(superseded) == 1 and superseded[0]["candle_ms"] == old_bar
+    assert trader.ledger["pending_entry_quotes"] == {} and trader.ledger["pending_entry_records"] == {}
+    assert not any(t.get("candle_ms") == old_bar for t in trader.ledger["positions"].values()
+                   if isinstance(t, dict))
+
+
+def test_ledger_without_pending_records_still_loads(tmp_path):
+    market = Market(start_bar=426)
+    trader = make(tmp_path, market)
+    trader.step(["SYN"])
+    import json as _json
+    with open(trader.ledger_path, encoding="utf-8") as fh:
+        raw = _json.load(fh)
+    raw.pop("pending_entry_records", None)
+    with open(trader.ledger_path, "w", encoding="utf-8") as fh:
+        _json.dump(raw, fh)
+    assert make(tmp_path, market).ledger["pending_entry_records"] == {}
 
 
 def test_no_duplicate_positions(tmp_path):

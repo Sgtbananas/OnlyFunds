@@ -8,8 +8,8 @@ exit rules)?
 Leakage controls:
 - Features are causal indicator values at bar t (see ``FEATURES``).
 - Labels use bars t+1 .. t+horizon only, and only for training.
-- Train / validation split is chronological per pair, with a purge gap of
-  ``horizon`` bars so no training label overlaps validation features.
+- Train / validation uses one UTC cutoff for every pair. Training rows
+  whose label horizon crosses that cutoff are purged.
 
 The model is only marked ``useful`` if, on the held-out validation period:
 - ROC AUC >= 0.55, and
@@ -43,7 +43,7 @@ MODEL_PATH = os.path.join(APP_ROOT, "state", "ml_filter.pkl")
 FEATURES = ["rsi", "ema_diff", "macd_hist_n", "bb_pctb", "bb_width", "atr_pct", "volatility", "trend_score",
             "ret_1", "ret_3", "ret_12", "vol_ratio", "ema_cross", "rsi_reversion", "macd_momentum",
             "bollinger_reversion", "signal", "confidence"]
-MODEL_VERSION = 3
+MODEL_VERSION = 4
 
 
 def build_features(sig: pd.DataFrame) -> pd.DataFrame:
@@ -130,30 +130,74 @@ def barrier_outcomes(df: pd.DataFrame, atr: pd.Series, rules: ExitRules, horizon
     return pd.Series(out, index=df.index)
 
 
+def _validation_split(frames: Dict[str, pd.DataFrame], val_frac: float):
+    if not 0 < val_frac < 1:
+        raise ValueError("validation fraction must be between 0 and 1")
+    times = {}
+    for pair, frame in frames.items():
+        if frame.empty:
+            continue
+        if "created_at" not in frame or not pd.api.types.is_integer_dtype(frame["created_at"]):
+            raise ValueError(f"{pair}: expected integer UTC bar timestamps in created_at")
+        column = frame["created_at"]
+        if column.isna().any() or not column.is_monotonic_increasing or not column.is_unique:
+            raise ValueError(f"{pair}: expected strictly increasing UTC bar timestamps")
+        times[pair] = column.to_numpy(dtype=np.int64)
+    timeline = np.unique(np.concatenate(list(times.values()))) if times else np.array([], dtype=np.int64)
+    if len(timeline) < 2:
+        raise ValueError("not enough distinct UTC bar timestamps to split")
+    return times, timeline[int(len(timeline) * (1 - val_frac))]
+
+
+def _split_dataset(frames, rules, horizon, strategy, threshold, val_frac, candidates_only,
+                   return_r, fee_rate, stop_slippage_pct, min_train_candidates=None):
+    if horizon < 1:
+        raise ValueError("label horizon must be at least one bar")
+    times, cutoff = _validation_split(frames, val_frac)
+    tr_X, tr_y, tr_candidates, va_X, va_y, va_r = [], [], [], [], [], []
+    for pair, df in frames.items():
+        if pair not in times:
+            continue
+        pair_times = times[pair]
+        sig = generate_signals(df.reset_index(drop=True), strategy=strategy, threshold=threshold)
+        X = build_features(sig)
+        y = triple_barrier_labels(sig, sig["ATR"], rules, horizon)
+        valid = y.notna() & X.notna().all(axis=1)
+        entry = sig["entry"]
+        first_validation_row = pair_times.searchsorted(cutoff)
+        idx = np.arange(len(sig))
+        train_m = valid & ((idx + horizon) < first_validation_row)
+        val_m = valid & (pair_times >= cutoff)
+        if candidates_only:
+            val_m &= entry
+        tr_X.append(X[train_m])
+        tr_y.append(y[train_m])
+        tr_candidates.append(entry[train_m])
+        va_X.append(X[val_m])
+        va_y.append(y[val_m])
+        if return_r:
+            r = barrier_outcomes(sig, sig["ATR"], rules, horizon, fee_rate, stop_slippage_pct)
+            va_r.append(r[val_m])
+    train_x, train_y, candidates = (pd.concat(parts, ignore_index=True) for parts in (tr_X, tr_y, tr_candidates))
+    train_candidates_only = candidates_only and (min_train_candidates is None
+                                                  or bool(candidates.sum() >= min_train_candidates))
+    if train_candidates_only:
+        train_x = train_x[candidates].reset_index(drop=True)
+        train_y = train_y[candidates].reset_index(drop=True)
+    validation = tuple(pd.concat(parts, ignore_index=True) for parts in (va_X, va_y))
+    if return_r:
+        validation += (pd.concat(va_r, ignore_index=True),)
+    return (train_x, train_y, *validation), train_candidates_only, cutoff
+
+
 def build_dataset(frames: Dict[str, pd.DataFrame], rules: ExitRules, horizon: int = 48,
                   strategy: str = "auto", threshold: float = 0.35, val_frac: float = 0.3,
                   candidates_only: bool = True, return_r: bool = False, fee_rate: float = 0.002,
                   stop_slippage_pct: float = 0.002):
-    """Chronological per-pair split with a purge gap. Returns (Xtr, ytr, Xva, yva)."""
-    tr_X, tr_y, va_X, va_y, va_r = [], [], [], [], []
-    for pair, df in frames.items():
-        sig = generate_signals(df.reset_index(drop=True), strategy=strategy, threshold=threshold)
-        X = build_features(sig)
-        y = triple_barrier_labels(sig, sig["ATR"], rules, horizon)
-        r = barrier_outcomes(sig, sig["ATR"], rules, horizon, fee_rate, stop_slippage_pct)
-        mask = y.notna() & X.notna().all(axis=1)
-        if candidates_only:
-            mask &= sig["entry"]
-        cut = int(len(sig) * (1 - val_frac))
-        idx = np.arange(len(sig))
-        train_m = mask & (idx < cut - horizon)        # purge: labels must end before validation starts
-        val_m = mask & (idx >= cut)
-        tr_X.append(X[train_m]); tr_y.append(y[train_m])
-        va_X.append(X[val_m]); va_y.append(y[val_m]); va_r.append(r[val_m])
-    cat = lambda parts: pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
-    if return_r:
-        return cat(tr_X), cat(tr_y), cat(va_X), cat(va_y), cat(va_r)
-    return cat(tr_X), cat(tr_y), cat(va_X), cat(va_y)
+    """Split at a shared UTC boundary and purge training labels across it."""
+    rows, _, _ = _split_dataset(frames, rules, horizon, strategy, threshold, val_frac,
+                                candidates_only, return_r, fee_rate, stop_slippage_pct)
+    return rows
 
 
 def train_filter(frames: Dict[str, pd.DataFrame], rules: Optional[ExitRules] = None, horizon: int = 48,
@@ -162,14 +206,12 @@ def train_filter(frames: Dict[str, pd.DataFrame], rules: Optional[ExitRules] = N
                  stop_slippage_pct: float = 0.002) -> Dict:
     """Train and validate the filter. Returns the model bundle (also saved when ``save_path``)."""
     rules = rules or ExitRules()
-    kw = dict(return_r=True, fee_rate=fee_rate, stop_slippage_pct=stop_slippage_pct)
-    Xtr, ytr, Xva, yva, rva = build_dataset(frames, rules, horizon, strategy, signal_threshold, **kw)
-    candidates_only = True
-    if len(Xtr) < min_samples:
-        # Too few rule-based entries: learn from all bars instead (documented in the report).
-        Xtr, ytr, Xva, yva, rva = build_dataset(frames, rules, horizon, strategy, signal_threshold,
-                                                candidates_only=False, **kw)
-        candidates_only = False
+    # Narrow samples for validation. Training may include other bars when too few candidates exist.
+    rows, candidates_only, cutoff = _split_dataset(
+        frames, rules, horizon, strategy, signal_threshold, 0.3, True, True,
+        fee_rate, stop_slippage_pct, min_train_candidates=min_samples,
+    )
+    Xtr, ytr, Xva, yva, rva = rows
     if len(Xtr) < min_samples or len(Xva) < 30:
         raise ValueError(f"not enough labelled samples (train={len(Xtr)}, validation={len(Xva)}); "
                          "fetch more history")
@@ -187,7 +229,8 @@ def train_filter(frames: Dict[str, pd.DataFrame], rules: Optional[ExitRules] = N
     report = {
         "trained_at": datetime.now(timezone.utc).isoformat(), "version": MODEL_VERSION,
         "pairs": list(frames), "horizon": horizon, "threshold": threshold,
-        "candidates_only": candidates_only,
+        "validation_start_bar_utc": pd.to_datetime(int(cutoff), unit="ms", utc=True).isoformat(),
+        "candidates_only": candidates_only, "validation_candidates_only": True,
         "train_samples": int(len(Xtr)), "validation_samples": int(len(Xva)),
         "train_auc": float(roc_auc_score(ytr, p_tr)),
         "validation_auc": auc, "validation_base_win_rate": base_rate,
@@ -203,12 +246,31 @@ def train_filter(frames: Dict[str, pd.DataFrame], rules: Optional[ExitRules] = N
         "validation_accepted_trades": int(accepted.sum()),
         "costs": {"fee_rate": fee_rate, "stop_slippage_pct": stop_slippage_pct},
     })
+    report["validation_opportunity_effect"] = opportunity_effect(rva, accepted)
     report["useful"] = edge_check(auc, int(accepted.sum()), gated_r, base_r)
     bundle = {"model": model, "features": FEATURES, "report": report}
     if save_path:
         save_bundle(bundle, save_path)
     logger.info("ML filter trained: %s", report)
     return bundle
+
+
+def opportunity_effect(outcomes, accepted):
+    """Measure rejected outcomes and all-candidate R sums on the same validation set."""
+    net = np.asarray(outcomes, dtype=float)
+    taken = np.asarray(accepted, dtype=bool)
+    if net.ndim != 1 or net.shape != taken.shape or not np.isfinite(net).all():
+        raise ValueError("opportunity effects require aligned, finite net outcomes")
+    rejected = net[~taken]
+    return {
+        "opportunities": int(len(net)),
+        "accepted": int(taken.sum()),
+        "missed_net_winners": int((rejected > 0).sum()),
+        "avoided_net_losers": int((rejected < 0).sum()),
+        "rejected_break_even": int((rejected == 0).sum()),
+        "sum_r_unfiltered": float(net.sum()),
+        "sum_r_accepted": float(net[taken].sum()),
+    }
 
 
 def edge_check(auc: float, accepted_trades: int, expectancy_r_accepted: float, expectancy_r_all: float,

@@ -757,6 +757,99 @@ def test_refused_or_rejected_cases_open_no_holdout_csv(done, world, spy, case, m
     assert spy.shared == []
 
 
+# ======================================================================== journal order (equal timestamps prove nothing)
+def _journal_events(state):
+    return [json.loads(x) for x in builtins.open(os.path.join(state, "journal.jsonl"), encoding="utf-8").read()
+            .splitlines()]
+
+
+def _line(evs, kind):
+    return next(i for i, e in enumerate(evs) if e["event"] == kind)
+
+
+def _swap(a, b):
+    def edit(evs):
+        i, j = _line(evs, a), _line(evs, b)
+        evs[i], evs[j] = evs[j], evs[i]
+        return evs
+    return edit
+
+
+def _evaluated_before_approved_at_one_time(evs):
+    """EVALUATED recorded before APPROVED, and the APPROVED line given the evaluation's own timestamp, so that
+    every time comparison in the verifier (each of them ``<=``) still holds."""
+    i, j = _line(evs, "APPROVED"), _line(evs, "EVALUATED")
+    evs[i]["time"] = evs[j]["time"]
+    evs[i], evs[j] = evs[j], evs[i]
+    return evs
+
+
+ORDER_CASES = {
+    "evaluated_before_approved_at_equal_time": _evaluated_before_approved_at_one_time,
+    "evaluated_before_approved": _swap("APPROVED", "EVALUATED"),
+    "approved_before_registered": _swap("REGISTERED", "APPROVED"),
+    "registered_before_locked": _swap("LOCKED", "REGISTERED"),
+    "evaluated_before_registered": _swap("REGISTERED", "EVALUATED"),
+    "reversed": lambda evs: evs[::-1],
+}
+
+
+def test_replay_keeps_each_events_journal_line_and_a_valid_fixture_is_in_order(done):
+    kinds = [e["event"] for e in _journal_events(done["access"])]
+    ev = V.replay(done["access"])[done["A"]]
+    seq = {k: [x["seq"] for x in ev[k]] for k in V.LIFECYCLE}
+    assert seq == {k: [kinds.index(k) + 1] for k in V.LIFECYCLE}, "seq is the event's line in the hash chain"
+    assert seq["LOCKED"] < seq["REGISTERED"] < seq["APPROVED"] < seq["EVALUATED"]
+    assert V.LIFECYCLE == ("LOCKED", "REGISTERED", "APPROVED", "EVALUATED") and V.lifecycle_order(ev) == []
+    out = verify(done)                                       # and the valid fixture verifies as before
+    assert out["status"] == "VERIFIED" and out["exit_code"] == 0 and out["independently_recalculated"] is True
+    assert out["failed_checks"] == [] and out["checks"]["state"] == {"kind": "provenance", "problems": []}
+
+
+def test_the_lifecycle_order_is_judged_by_journal_line_only():
+    def ev(**lines):
+        return {k: [{"seq": n} for n in (v if isinstance(v, list) else [v])] for k, v in lines.items()}
+    assert V.lifecycle_order(ev(LOCKED=1, REGISTERED=2, APPROVED=3, EVALUATED=4)) == []
+    assert V.lifecycle_order(ev(LOCKED=1, REGISTERED=5, APPROVED=9, EVALUATED=40)) == []    # other lines in between
+    assert V.lifecycle_order(ev(LOCKED=1, REGISTERED=2, EVALUATED=3)) == []    # a missing approval is another check
+    assert V.lifecycle_order(ev(LOCKED=1)) == [] and V.lifecycle_order({}) == []
+    for bad in (ev(LOCKED=1, REGISTERED=2, APPROVED=4, EVALUATED=3), ev(LOCKED=2, REGISTERED=1, APPROVED=3, EVALUATED=4),
+                ev(LOCKED=1, REGISTERED=3, APPROVED=2, EVALUATED=4), ev(LOCKED=4, REGISTERED=3, APPROVED=2, EVALUATED=1),
+                ev(LOCKED=1, REGISTERED=2, EVALUATED=[3, 5], APPROVED=4),      # one evaluation ahead of the approval
+                ev(LOCKED=[1, 5], REGISTERED=2, APPROVED=3, EVALUATED=4),      # a second lock after the registration
+                ev(LOCKED=2, EVALUATED=1)):
+        got = V.lifecycle_order(bad)
+        assert len(got) == 1 and "out of order" in got[0] and "whatever their timestamps" in got[0]
+    assert "EVALUATED at line 3" in V.lifecycle_order(ev(LOCKED=1, REGISTERED=2, APPROVED=4, EVALUATED=3))[0]
+
+
+@pytest.mark.parametrize("case", sorted(ORDER_CASES))
+def test_a_rechained_journal_with_events_out_of_order_is_rejected_before_any_holdout_open(done, spy, case):
+    """The journal is rewritten with the plan's events in another order and re-chained, so its hash chain and every
+    artifact hash are valid. With equal timestamps no time comparison can tell; the journal sequence does."""
+    rewrite(done["access"], ORDER_CASES[case])
+    evs = _journal_events(done["access"])
+    assert V._chain(builtins.open(os.path.join(done["access"], "journal.jsonl"), "rb").read()) == evs   # a valid chain
+    hold = holdout_csvs(done["intake"])
+    spy.reset()
+    out = verify(done)
+    assert out["status"] == "REJECTED_MISMATCH" and out["exit_code"] == 2
+    assert out["independently_recalculated"] is False and out["recalculated_label"] is None
+    assert "state" in failed(out) and out["checks"]["state"]["kind"] == "provenance"
+    assert any("out of order" in p and "whatever their timestamps" in p for p in out["checks"]["state"]["problems"])
+    assert out["checks"]["holdout_bars"]["problems"] == []          # never reached: the run stopped at the state check
+    assert hold and not set(spy.opens) & set(hold), f"{case}: a HOLDOUT CSV was opened"
+    # no intake segment CSV of any role (WARMUP or HOLDOUT): the calibration state's own run outputs (for example
+    # calibration_table.csv) are re-hashed by its ledger replay before the state check stops, and are not segments
+    segments = [x for x in spy.under(os.path.join(done["intake"], "batches")) if x.endswith(".csv")]
+    assert not segments, f"{case}: an intake segment CSV was opened ({segments[:3]})"
+    assert spy.shared == []
+    if case == "evaluated_before_approved_at_equal_time":
+        i, j = _line(evs, "EVALUATED"), _line(evs, "APPROVED")
+        assert i < j and evs[i]["time"] == evs[j]["time"]
+        assert failed(out) == ["state"], "every timestamp check still holds: only the journal sequence gives it away"
+
+
 def test_a_later_holdout_batch_past_the_window_is_rejected_on_metadata_before_any_holdout_open(done, spy):
     """A later synthetic HOLDOUT batch for a bound pair, after the evaluated dates: the series fingerprint changes
     but the in-window coverage does not, so the pin must be compared on the replayed metadata before any CSV opens."""

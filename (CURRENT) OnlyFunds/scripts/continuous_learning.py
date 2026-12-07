@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from core import venues  # noqa: E402
+from core import model_integrity, venues  # noqa: E402
 from core.core_data import fetch_klines  # noqa: E402
 from core.ml_filter import MODEL_PATH, train_filter  # noqa: E402
 from utils.config import build_settings, load_config  # noqa: E402
@@ -39,6 +39,7 @@ def main(argv=None):
     bundle = train_filter(frames, bt.exit_rules, horizon=int(cfg.section("ml").get("horizon", 48)),
                           threshold=bt.ml_threshold, strategy=bt.strategy, signal_threshold=bt.threshold,
                           save_path=MODEL_PATH)
+    model_integrity.record(MODEL_PATH)
     print(json.dumps(bundle["report"], indent=2, default=str))
     print("Model shows an out-of-sample edge." if bundle["report"]["useful"]
           else "Model shows NO out-of-sample edge; keep ml.enabled: false.")
