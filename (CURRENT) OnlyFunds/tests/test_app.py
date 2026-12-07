@@ -1,4 +1,4 @@
-"""Streamlit integration test: runs main.py headless with CoinEx faked (no network)."""
+"""Streamlit integration test: runs main.py headless with a fake exchange (no network)."""
 import json
 import logging
 import os
@@ -19,20 +19,30 @@ MARKETS = {"BTCUSDT": MKT("BTCUSDT", "BTC"), "ETHUSDT": MKT("ETHUSDT", "ETH"), "
 DATA = {p: synthetic_ohlcv(1200, seed=i + 1, start=100 * (i + 1)) for i, p in enumerate(MARKETS)}
 
 
+class FakeExchange:
+    """In-process stand-in for an active venue; nothing here touches a network."""
+    has_credentials = False
+
+    def get_markets(self, refresh=False, ttl=600):
+        return MARKETS
+
+    def get_tickers(self, markets=None):
+        return [{"market": m, "value": str(1000 - i)} for i, m in enumerate(MARKETS)]
+
+    def get_ticker(self, m):
+        return {"market": m, "last": str(DATA[m]["Close"].iloc[-1])}
+
+    def get_klines(self, m, interval="5m", limit=500, **k):
+        return DATA[m].tail(limit).reset_index(drop=True)
+
+
 @pytest.fixture
 def app_env(tmp_path, monkeypatch):
     monkeypatch.setenv("OF2_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("OF2_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(requests.Session, "request",
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("network used in UI test")))
-    monkeypatch.setattr(cx.CoinExClient, "get_markets", lambda self, refresh=False, ttl=600: MARKETS)
-    monkeypatch.setattr(cx.CoinExClient, "get_tickers",
-                        lambda self, markets=None: [{"market": m, "value": str(1000 - i)} for i, m in enumerate(MARKETS)])
-    monkeypatch.setattr(cx.CoinExClient, "get_ticker",
-                        lambda self, m: {"market": m, "last": str(DATA[m]["Close"].iloc[-1])})
-    monkeypatch.setattr(cx.CoinExClient, "get_klines",
-                        lambda self, m, interval="5m", limit=500, **k: DATA[m].tail(limit).reset_index(drop=True))
-    core_data._client = None
+    monkeypatch.setattr(core_data, "_client", FakeExchange())
     yield tmp_path
 
 
@@ -59,6 +69,41 @@ def test_app_starts_and_shows_market(app_env):
     assert not at.error, [e.value for e in at.error]
 
 
+def test_refresh_buttons_clear_their_caches(app_env):
+    # measured 7 Dec 2026: both buttons called .clear() on the uncached wrapper and replaced the page with an error
+    at = run_app()
+    for label in ("🔄 Refresh pair list", "Refresh market data"):
+        button(at, label).click().run()
+        assert not at.exception, (label, [e.value for e in at.exception])
+        assert {"Last close", "Signal"} <= {m.label for m in at.metric}
+
+
+def test_research_tab_shows_outputs_and_says_when_missing(app_env):
+    at = run_app()
+    assert any("No output found for 'Shadow tracking'" in i.value for i in at.info)
+    state = app_env / "state"
+    (state / "shadow").mkdir(parents=True, exist_ok=True)
+    (state / "shadow" / "HEALTH_LATEST.md").write_text(
+        "# OF2 shadow health: OK\n\nChecked 2026-12-07T00:30:10+00:00; tracker exit 0\n\n## Open issues\n\n- none\n",
+        encoding="utf-8")
+    (state / "research_auto" / "reports").mkdir(parents=True)
+    (state / "research_auto" / "reports" / "cycle_2026-12-07.md").write_text("- Trials counted so far: 12\n", encoding="utf-8")
+    at = run_app()
+    assert any("Shadow tracker health: **OK**" in s.value for s in at.success)
+    assert any("Automated research unavailable" in e.value for e in at.error)   # malformed report is said, not hidden
+    assert not any("No output found for 'Shadow tracking'" in i.value for i in at.info)
+
+
+def test_research_tab_shows_shortlist_against_usdt_and_btc(app_env):
+    at = run_app()
+    assert any("No output found for 'Shortlist against USDT and BTC'" in i.value for i in at.info)
+    folder = app_env / "state" / "research_shortlist"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "SHORTLIST_LATEST.json").write_text("{broken", encoding="utf-8")
+    at = run_app()
+    assert any("Shortlist against USDT and BTC unavailable" in e.value for e in at.error)
+
+
 def test_backtest_from_ui(app_env):
     at = run_app()
     button(at, "▶ Run backtest").click().run()
@@ -81,8 +126,8 @@ def test_status_controls(app_env):
     at = run_app()
     button(at, "Reconcile paper ledger").click().run()
     assert any("Ledger consistent" in s.value for s in at.success)
-    button(at, "Test CoinEx connection").click().run()
-    assert any("CoinEx public API OK" in s.value for s in at.success)
+    assert not any(b.label.startswith("Test CoinEx") for b in at.button)
+    assert any("Active exchange: **none**" in m.value for m in at.markdown)
     for cb in at.checkbox:
         if cb.label == "Confirm emergency stop":
             cb.check()
@@ -116,7 +161,7 @@ def test_corrupt_ledger_does_not_take_down_other_tabs(app_env):
     (paper / "paper_ledger.json").write_text("{broken")
     at = run_app()
     assert any("cannot be read" in e.value for e in at.error)
-    assert any(b.label == "Test CoinEx connection" for b in at.button), "status tab must still render"
+    assert any(b.label.startswith("Reconcile paper ledger") for b in at.button), "status tab must still render"
     assert (paper / "paper_ledger.json").exists()
 
 

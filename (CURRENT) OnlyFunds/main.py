@@ -6,6 +6,7 @@ PAPER TRADING ONLY. Live order placement is locked in code
 from __future__ import annotations
 
 import copy
+from functools import partial
 import json
 import logging
 import os
@@ -26,12 +27,13 @@ try:
 except ImportError:
     pass
 
-from core import autotune, dashboard, evaluation
+from core import autotune, dashboard, evaluation, model_integrity, project_status, venues
 from core.backtester import run_backtest, run_out_of_sample
-from core.coinex_client import INTERVAL_MAP, CoinExError, top_usdt_markets
-from core.core_data import fetch_klines, get_client, normalize_ohlcv
+from core.coinex_client import INTERVAL_MAP, top_usdt_markets
+from core.core_data import fetch_klines, get_client, normalize_ohlcv, venue_min_notional
 from core.core_signals import STRATEGY_NAMES, generate_signals
 from core.ml_filter import load_bundle, train_filter
+from core.nonkyc_client import pegged_markets
 from core.paper_trader import LedgerBusy, LedgerCorrupt, LedgerModeMismatch, PaperTrader, quarantine_ledger
 from core.risk_manager import RiskManager
 from core.safety_halt import (EVENTS_FILE, HOLD_RELEASE_PHRASE, RESUME_PHRASE, clear_kill_switch, entry_status,
@@ -49,6 +51,24 @@ STATE_DIR = os.environ.get("OF2_STATE_DIR") or os.path.join(APP_ROOT, "state")
 LOG_DIR = os.environ.get("OF2_LOG_DIR") or os.path.join(APP_ROOT, "logs")   # tests point this at a temp folder
 BACKTEST_RESULTS_FILE = os.path.join(STATE_DIR, "backtest_results.json")
 ML_MODEL_PATH = os.path.join(STATE_DIR, "ml_filter.pkl")
+
+
+def load_model(path: str):
+    """A saved model is loaded only if it passes the integrity check. A refusal is an error, never "no model"."""
+    if not model_integrity.verified(path):
+        raise model_integrity.ModelRefused("it failed its integrity check (changed file or unpermitted content)")
+    return load_bundle(path)
+
+
+def research_refusal() -> str:
+    """Training and tuning must not move onto the thin, read-only paper-data venue."""
+    if venues.PAPER_DATA_VENUE == "binance":
+        return ("Training, strategy comparison and optimisation are off here: this is the rolling paper feed. Research "
+                "uses the verified Binance historical datasets.")
+    if venues.PAPER_DATA_VENUE in venues.active_venues():
+        return ("Training, strategy comparison and optimisation are off here: NonKYC is read-only paper data and is "
+                "too thin to train on. Research uses the verified Binance datasets.")
+    return ""
 KILL_SWITCH_FILE = os.path.join(STATE_DIR, "KILL_SWITCH")
 USER_SETTINGS_PATH = user_settings.settings_path(STATE_DIR)    # allow-listed preferences; config.yaml is never written
 SAFETY_EVENTS_PATH = os.path.join(STATE_DIR, EVENTS_FILE)
@@ -78,28 +98,46 @@ def load_cfg() -> Config:
     return Config(os.path.join(APP_ROOT, "config", "config.yaml"))
 
 
-@st.cache_data(ttl=600, show_spinner=False)
+def venue_paper_dir(mode: str) -> str:
+    """Each venue keeps its own paper ledgers, because the same coin trades at different prices on each."""
+    return paper_state_dir(venues.paper_root(STATE_DIR), mode)
+
+
 def cached_universe(limit: int) -> tuple:
-    """(pairs, error). Ranked by 24h quote volume, live from CoinEx."""
+    return _cached_universe(limit, venues.PAPER_DATA_VENUE)
+
+
+def cached_klines(pair: str, interval: str, limit: int) -> tuple:
+    return _cached_klines(pair, interval, limit, venues.PAPER_DATA_VENUE)
+
+
+def cached_markets() -> tuple:
+    return _cached_markets(venues.PAPER_DATA_VENUE)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_universe(limit: int, venue_key: str) -> tuple:
+    """(pairs, error). Ranked by 24h quote volume from the active exchange."""
     try:
-        return top_usdt_markets(get_client(), limit=limit, exclude=BLACKLISTED_TOKENS), ""
+        client = get_client(venue_key)
+        return top_usdt_markets(client, limit=limit, exclude=BLACKLISTED_TOKENS | pegged_markets(client)), ""
     except Exception as exc:
         return [], f"{type(exc).__name__}: {exc}"
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def cached_klines(pair: str, interval: str, limit: int) -> tuple:
+def _cached_klines(pair: str, interval: str, limit: int, venue_key: str) -> tuple:
     try:
-        df = fetch_klines(pair, interval, limit)
-        return df, df.attrs.get("source", "coinex"), ""
+        df = fetch_klines(pair, interval, limit, venue=venue_key)
+        return df, df.attrs.get("source", "exchange"), ""
     except Exception as exc:
         return pd.DataFrame(), "none", f"{type(exc).__name__}: {exc}"
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def cached_markets() -> tuple:
+def _cached_markets(venue_key: str) -> tuple:
     try:
-        return get_client().get_markets(), ""
+        return get_client(venue_key).get_markets(), ""
     except Exception as exc:
         return {}, f"{type(exc).__name__}: {exc}"
 
@@ -143,6 +181,18 @@ tcfg = cfg.trading
 st.sidebar.title("OnlyFunds 2")
 if LIVE_TRADING_LOCKED:
     st.sidebar.success("🧪 Paper trading only. Live trading is locked.")
+venues.sync_saved(STATE_DIR)                 # a selection saved in the Control Centre applies on the next page run
+if venues.PAPER_DATA_VENUE in venues.PAPER_VENUES:
+    chosen_venue = st.sidebar.selectbox("Market data", venues.PAPER_VENUES,
+                                        index=venues.PAPER_VENUES.index(venues.PAPER_DATA_VENUE),
+                                        format_func=venues.venue_label,
+                                        help="Binance and NonKYC trade at different prices, so each has its own candles, "
+                                             "quotes and paper ledger.")
+    if chosen_venue != venues.PAPER_DATA_VENUE:
+        venues.select_venue(chosen_venue, STATE_DIR)
+        st.rerun()
+elif "OF2_PAPER_DATA_VENUE" not in os.environ:
+    st.sidebar.error("The saved market selection is unreadable, so no market data is being used.")
 
 profile = st.sidebar.selectbox("Trading profile", PROFILES, index=PROFILES.index(cfg.profile),
                                help="Sets threshold, risk per trade and exposure caps (config.yaml → profiles).")
@@ -160,9 +210,9 @@ interval = st.sidebar.selectbox("Candle interval", INTERVALS,
 universe_size = int(tcfg.get("pair_universe_size", 200))
 universe, universe_err = cached_universe(universe_size)
 if universe_err:
-    st.sidebar.warning(f"CoinEx pair list unavailable — using config pairs. ({universe_err[:120]})")
+    st.sidebar.warning(f"No exchange pair list — using config pairs. ({universe_err[:120]})")
 if st.sidebar.button("🔄 Refresh pair list"):
-    cached_universe.clear()
+    _cached_universe.clear()     # the cache lives on the venue-keyed function, not on the wrapper
     st.rerun()
 cfg_pairs = list(tcfg.get("pairs", ["BTCUSDT"]))
 saved_pairs = user_settings.load(USER_SETTINGS_PATH).get("pairs") or []
@@ -210,8 +260,8 @@ st.sidebar.caption(f"Risk/trade {paper_settings.risk.risk_per_trade:.2%} · max 
 
 # ------------------------------------------------------------------- tabs
 st.title("📈 OnlyFunds 2")
-tab_market, tab_bt, tab_paper, tab_ml, tab_status = st.tabs(
-    ["Market", "Backtest", "Paper trading", "ML & optimisation", "Risk & status"])
+tab_market, tab_bt, tab_paper, tab_ml, tab_research, tab_status = st.tabs(
+    ["Market", "Backtest", "Paper trading", "ML & optimisation", "Research", "Risk & status"])
 
 
 # ================================================================= MARKET
@@ -223,13 +273,13 @@ with tab_market:
         mpair = c1.selectbox("Pair", pairs, key="market_pair")
         mlimit = c2.slider("Candles", 200, 1000, 500, 50, key="market_limit")
         if st.button("Refresh market data"):
-            cached_klines.clear()
+            _cached_klines.clear()
         df, source, err = cached_klines(mpair, interval, mlimit)
         if err:
             st.error(f"No market data for {mpair}: {err}")
         else:
-            if source != "coinex":
-                st.warning(f"CoinEx unreachable — showing cached candles ({len(df)} bars, last "
+            if source != "exchange":
+                st.warning(f"Exchange data unavailable — showing saved candles ({len(df)} bars, last "
                            f"{df['timestamp'].iloc[-1] if 'timestamp' in df else '?'}).")
             try:
                 sig = generate_signals(df, strategy=strategy, threshold=threshold,
@@ -346,22 +396,30 @@ PAPER_MODE_LABELS = {APPROVED: "Validated strategies only (default)",
 
 
 def make_trader(mode: str) -> PaperTrader:
-    markets, _ = cached_markets()
+    venue = venues.PAPER_DATA_VENUE
+    client = get_client(venue)
+    markets, _ = _cached_markets(venue)
+    minimum = venue_min_notional(paper_settings.risk.min_notional, pairs, client=client, venue=venue)
     ex = PaperExecutor(paper_settings.fee_rate, paper_settings.slippage_pct, markets=markets or None,
-                       min_notional=paper_settings.risk.min_notional)
+                       min_notional=minimum)
     settings = copy.deepcopy(paper_settings)
+    settings.risk.min_notional = minimum
     settings.mode = mode
     want_ml = bool(paper_settings.use_ml or st.session_state.get("use_ml"))
-    ml = resolve_ml_bundle(mode, want_ml, lambda: load_bundle(ML_MODEL_PATH))   # same rule as run_paper.py
+    ml = resolve_ml_bundle(mode, want_ml, lambda: load_bundle(ML_MODEL_PATH) if model_integrity.verified(ML_MODEL_PATH) else None)   # same rule as run_paper.py
     if want_ml and ml.status != "validated":
         log.warning("ML gate (%s account): %s", mode, ml.reason)
     settings.use_ml = ml.use_ml
-    return PaperTrader(settings, paper_state_dir(STATE_DIR, mode), price_fn=live_price, executor=ex,
-                       ml_bundle=ml.bundle)
+    folder = paper_state_dir(venues.paper_root(STATE_DIR, venue), mode)
+    venues.claim_ledger(folder, venue)
+    return PaperTrader(settings, folder,
+                       data_fn=partial(fetch_klines, client=client, venue=venue),
+                       price_fn=lambda pair: float(client.get_ticker(pair)["last"]), executor=ex,
+                       ml_bundle=ml.bundle, quote_fn=getattr(client, "get_quote", None))
 
 
 def ledger_exists(mode: str) -> bool:
-    return os.path.exists(os.path.join(paper_state_dir(STATE_DIR, mode), "paper_ledger.json"))
+    return os.path.exists(os.path.join(venue_paper_dir(mode), "paper_ledger.json"))
 
 
 def render_paper(trader: PaperTrader) -> None:
@@ -426,7 +484,7 @@ def render_paper(trader: PaperTrader) -> None:
 
 
 with tab_paper:
-    st.subheader("Paper trading (simulated orders on live CoinEx data)")
+    st.subheader("Paper trading (simulated orders; needs an active exchange for live data)")
     st.caption("Decides once per completed candle. Orders are simulated with fees and slippage; nothing is sent "
                "to the exchange. For unattended operation run `python run_paper.py` instead of keeping this tab open.")
     paper_mode = st.radio("Paper account", [APPROVED, EXPERIMENTAL], format_func=PAPER_MODE_LABELS.get,
@@ -454,11 +512,11 @@ with tab_paper:
             trader = make_trader(paper_mode)
         except LedgerCorrupt as exc:
             st.error(f"Paper ledger cannot be read: {exc}")
-            st.caption(f"Nothing was overwritten. Inspect {paper_state_dir(STATE_DIR, paper_mode)} first if you "
+            st.caption(f"Nothing was overwritten. Inspect {venue_paper_dir(paper_mode)} first if you "
                        "need the history.")
             if st.checkbox("I understand the corrupt ledger will be moved aside, not deleted") and \
                     st.button("Move corrupt ledger aside and start a new paper account"):
-                moved = quarantine_ledger(paper_state_dir(STATE_DIR, paper_mode))
+                moved = quarantine_ledger(venue_paper_dir(paper_mode))
                 st.success(f"Moved: {moved}. Reload the page.")
         except LedgerModeMismatch as exc:
             st.error(f"Paper ledger refused: {exc}")
@@ -519,7 +577,7 @@ with tab_ml:
                "than taking every signal). That is a preliminary screening result computed by the training run "
                "itself: it is not independent validation and not evidence that any strategy is profitable.")
     try:                                     # a damaged file must never crash the tab
-        bundle, ml_load_error = load_bundle(ML_MODEL_PATH), None
+        bundle, ml_load_error = load_model(ML_MODEL_PATH), None
     except Exception as exc:
         bundle, ml_load_error = None, f"{type(exc).__name__}: {exc}"
     ml_state = "invalid" if ml_load_error else ml_bundle_status(bundle)   # same check the paper trader applies
@@ -560,9 +618,12 @@ with tab_ml:
                          disabled=not ml_allowed,
                          help="Available only when the saved model is independently verified, or in the "
                               "experimental paper account.")
+    refused = research_refusal()
+    if refused:
+        st.warning(refused)
     c1, c2 = st.columns(2)
     ml_pairs = c1.multiselect("Training pairs", pairs, default=pairs[:3], key="ml_pairs")
-    if c2.button("Train ML filter", disabled=not ml_pairs):
+    if c2.button("Train ML filter", disabled=not ml_pairs or bool(refused)):
         frames = {}
         for p in ml_pairs:
             df, source, err = cached_klines(p, interval, 1000)
@@ -575,10 +636,11 @@ with tab_ml:
                 with st.spinner("Training…"):
                     b = train_filter(frames, bt_cfg.exit_rules, threshold=bt_cfg.ml_threshold, strategy=strategy,
                                      signal_threshold=threshold, save_path=ML_MODEL_PATH)
+                model_integrity.record(ML_MODEL_PATH)
                 st.json(b["report"])
             except Exception as exc:
                 show_error("ML training failed", exc)
-    if st.button("Compare rule-only vs ML-gated (out-of-sample)", disabled=not pairs):
+    if st.button("Compare rule-only vs ML-gated (out-of-sample)", disabled=not pairs or bool(refused)):
         df, source, err = cached_klines(pairs[0], interval, 1000)
         if err:
             st.error(err)
@@ -598,7 +660,7 @@ with tab_ml:
                "'credible_edge' requires profit factor > 1.1, beating buy-and-hold, positive walk-forward "
                "results on most folds and at least 30 trades. Slow: a few backtests per pair and strategy.")
     cmp_pairs = st.multiselect("Pairs to compare", pairs, default=pairs[:1], key="cmp_pairs")
-    if st.button("Compare strategies", disabled=not cmp_pairs):
+    if st.button("Compare strategies", disabled=not cmp_pairs or bool(refused)):
         frames = {}
         for p in cmp_pairs:
             df, source, err = cached_klines(p, interval, 1000)
@@ -623,7 +685,7 @@ with tab_ml:
     c1, c2 = st.columns(2)
     opt_pair = c1.selectbox("Pair", pairs or ["BTCUSDT"], key="opt_pair")
     wf = c2.checkbox("Walk-forward (4 folds)")
-    if st.button("Run optimisation"):
+    if st.button("Run optimisation", disabled=bool(refused)):
         df, source, err = cached_klines(opt_pair, interval, 1000)
         if err:
             st.error(err)
@@ -763,20 +825,82 @@ with tab_status:
 
     st.divider()
     st.subheader("Exchange")
-    client = get_client()
     st.markdown(f"- Live trading: **{'LOCKED' if LIVE_TRADING_LOCKED else 'unlocked'}**\n"
-                f"- API credentials present: **{'yes' if client.has_credentials else 'no'}** "
-                "(read from environment / .env; never shown)")
-    if st.button("Test CoinEx connection"):
-        try:
-            t0 = time.time()
-            n = len(client.get_markets(refresh=True))
-            st.success(f"CoinEx public API OK: {n} markets ({(time.time() - t0) * 1000:.0f} ms)")
-        except Exception as exc:
-            st.error(f"CoinEx unreachable: {exc}")
-        if client.has_credentials:
-            try:
-                bal = client.get_spot_balance()
-                st.write({k: v for k, v in bal.items() if v["available"] or v["frozen"]})
-            except CoinExError as exc:
-                st.error(f"Balance check failed: {exc}")
+                + (f"- Active exchange: **{venues.venue_label(venues.PAPER_DATA_VENUE)}** (read-only market data for "
+                   "paper trading; CoinEx removed)"
+                   if venues.active_venues() else "- Active exchange: **none** (CoinEx has been removed)"))
+
+
+# ================================================================ RESEARCH
+def research_section(title: str, read, show) -> None:
+    """One read-only research panel; a missing or broken file is said on screen and the other panels still show."""
+    st.subheader(title)
+    try:
+        data = read(STATE_DIR)
+    except project_status.ProjectStatusError as exc:
+        show_error(f"{title} unavailable", exc)
+        return
+    if data is None or data == []:
+        st.info(f"No output found for '{title}' under {STATE_DIR}.")
+        return
+    show(data)
+
+
+def show_health(h: dict) -> None:
+    (st.success if h["status"].upper() == "OK" else st.warning)(
+        f"Shadow tracker health: **{h['status']}** (checked {h['checked']})")
+    for issue in h["open_issues"]:
+        st.warning(issue)
+    with st.expander("Full health report"):
+        st.markdown(h["text"])
+
+
+def show_shadow(r: dict) -> None:
+    st.caption(f"Run {r['run']}, evaluated through UTC day {r['evaluated_through']}. Research only: frozen strategies "
+               "tracked forward on new data, no orders and no capital.")
+    with st.expander("Full shadow report (T50 and RS3)"):
+        st.markdown(r["text"])
+
+
+def show_cycle(r: dict) -> None:
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Trials counted", r["trials"])
+    c2.metric("Passed the DEV gate", r["passed_dev"])
+    c3.metric("Survivors", r["survivors"])
+    st.caption(f"Cycle {r['cycle']}. Exploration data only; a survivor would become a candidate for forward shadow "
+               "tracking, not a profit claim.")
+    with st.expander("Full cycle report"):
+        st.markdown(r["text"])
+
+
+def show_progress(p: dict) -> None:
+    {"survivor": st.success, "improving": st.info, "flat": st.warning}.get(p["direction"], st.info)(p["verdict"])
+    chart = pd.DataFrame([r for r in p["rows"] if r["best DSR"] is not None]).set_index("trials")
+    st.line_chart(chart[["best DSR", "DSR bar"]], height=220)
+    st.caption("Best deflated Sharpe ratio (DSR) of all trials so far, by number of trials run, against the bar a "
+               "candidate must reach before forward tracking. A rising line means the search is getting closer.")
+    with st.expander("Every cycle"):
+        st.dataframe(pd.DataFrame(p["rows"]), use_container_width=True, hide_index=True)
+
+
+def show_shortlist(s: dict) -> None:
+    n = len(s["rows"])
+    (st.success if s["passed_both"] else st.info if s["passed_usdt"] else st.warning)(
+        f"Step 1 (beat holding USDT): **{s['passed_usdt']} of {n}**. Step 2 (also beat holding BTC): "
+        f"**{s['passed_both']} of {n}**.")
+    st.dataframe(pd.DataFrame(s["rows"]), use_container_width=True, hide_index=True)
+    st.caption(f"Generated {s['generated']}; USDT held at {s['usdt_apy'] * 100:.1f}% a year. ROI is counted in USDT. "
+               "'In coins' is the share of time money was in coins rather than USDT. DEV = 2019-22, VAL = 2023-24. "
+               "Research only: a pass makes a candidate for forward shadow tracking, not a profit claim.")
+
+
+with tab_research:
+    st.caption("What the project's research jobs have produced, read from the state folder. Read-only: nothing here "
+               "trades or changes a setting.")
+    research_section("Shortlist against USDT and BTC", project_status.shortlist_benchmark, show_shortlist)
+    research_section("Are we heading in the right direction?", project_status.research_progress, show_progress)
+    research_section("Shadow tracking", project_status.shadow_health, show_health)
+    research_section("Shadow report", project_status.shadow_report, show_shadow)
+    research_section("Automated research", project_status.latest_research_cycle, show_cycle)
+    research_section("Forward paper deployments", project_status.forward_deployments,
+                     lambda rows: st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True))
