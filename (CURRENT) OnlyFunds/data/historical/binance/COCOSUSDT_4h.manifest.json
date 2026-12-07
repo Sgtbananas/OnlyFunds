@@ -1,0 +1,75 @@
+{
+  "exchange": "binance",
+  "symbol": "COCOSUSDT",
+  "interval": "4h",
+  "source_url": "https://api.binance.com/api/v3/klines",
+  "request": {
+    "url": "https://api.binance.com/api/v3/klines",
+    "symbol": "COCOSUSDT",
+    "interval": "4h",
+    "start": "2019-01-01",
+    "end_exclusive": "2025-01-01"
+  },
+  "downloaded_at_utc": "2026-11-11T06:56:21+00:00",
+  "rows": 8238,
+  "sha256": "c71ffe6193560684632e9a3ede4e80d1b2f9ac86d8f384e252d2293fcb4571b3",
+  "quality": {
+    "rows": 8238,
+    "first_candle": "2019-08-21 08:00:00+00:00",
+    "last_candle": "2023-05-29 04:00:00+00:00",
+    "expected_rows": 8262,
+    "duplicates": 0,
+    "unsorted": false,
+    "misaligned": 0,
+    "missing_candles": 24,
+    "gap_count": 2,
+    "largest_gaps": [
+      {
+        "after": "2021-01-19 00:00:00+00:00",
+        "missing": 23
+      },
+      {
+        "after": "2020-02-19 08:00:00+00:00",
+        "missing": 1
+      }
+    ],
+    "nan_values": 0,
+    "non_positive_prices": 0,
+    "high_below_open_close_or_low": 0,
+    "low_above_open_close_or_high": 0,
+    "negative_volume": 0,
+    "zero_volume_candles": 1,
+    "max_abs_hourly_log_return": 6.78725272143787,
+    "extreme_moves_over_25pct": 23,
+    "problems": [],
+    "warnings": [
+      "missing_candles",
+      "zero_volume_candles",
+      "extreme_moves_over_25pct"
+    ],
+    "ok": true
+  },
+  "note": "Exchange-sourced candles; missing candles are not filled. Not CoinEx data.",
+  "cost_assumptions": {
+    "exchange": {
+      "fee_rate_per_side": {
+        "value": 0.001,
+        "status": "published Binance base spot fee (no VIP/BNB discount); not verified for any account"
+      },
+      "slippage_pct": {
+        "value": 0.0005,
+        "status": "assumption, not measured"
+      },
+      "stop_slippage_pct": {
+        "value": 0.002,
+        "status": "assumption, not measured"
+      }
+    },
+    "evaluation_default": {
+      "fee_rate_per_side": {
+        "value": 0.002,
+        "status": "CoinEx default taker fee as shown in the CoinEx API v2 documentation example; used for all OF2 evaluations; not verified for any account"
+      }
+    }
+  }
+}
