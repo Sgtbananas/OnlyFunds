@@ -1,0 +1,70 @@
+{
+  "exchange": "binance",
+  "symbol": "DREPUSDT",
+  "interval": "1d",
+  "source_url": "https://api.binance.com/api/v3/klines",
+  "request": {
+    "url": "https://api.binance.com/api/v3/klines",
+    "symbol": "DREPUSDT",
+    "interval": "1d",
+    "start": "2019-01-01",
+    "end_exclusive": "2025-01-01"
+  },
+  "downloaded_at_utc": "2026-11-10T12:10:51+00:00",
+  "rows": 1537,
+  "sha256": "faba80eceff3cd6b153082e3f394d583ec5f48aebb8dce2dcaad78d594baadc9",
+  "quality": {
+    "rows": 1537,
+    "first_candle": "2020-01-16 00:00:00+00:00",
+    "last_candle": "2024-04-03 00:00:00+00:00",
+    "expected_rows": 1540,
+    "duplicates": 0,
+    "unsorted": false,
+    "misaligned": 0,
+    "missing_candles": 3,
+    "gap_count": 1,
+    "largest_gaps": [
+      {
+        "after": "2021-03-29 00:00:00+00:00",
+        "missing": 3
+      }
+    ],
+    "nan_values": 0,
+    "non_positive_prices": 0,
+    "high_below_open_close_or_low": 0,
+    "low_above_open_close_or_high": 0,
+    "negative_volume": 0,
+    "zero_volume_candles": 0,
+    "max_abs_hourly_log_return": 4.6782124657215505,
+    "extreme_moves_over_25pct": 34,
+    "problems": [],
+    "warnings": [
+      "missing_candles",
+      "extreme_moves_over_25pct"
+    ],
+    "ok": true
+  },
+  "note": "Exchange-sourced candles; missing candles are not filled. Not CoinEx data.",
+  "cost_assumptions": {
+    "exchange": {
+      "fee_rate_per_side": {
+        "value": 0.001,
+        "status": "published Binance base spot fee (no VIP/BNB discount); not verified for any account"
+      },
+      "slippage_pct": {
+        "value": 0.0005,
+        "status": "assumption, not measured"
+      },
+      "stop_slippage_pct": {
+        "value": 0.002,
+        "status": "assumption, not measured"
+      }
+    },
+    "evaluation_default": {
+      "fee_rate_per_side": {
+        "value": 0.002,
+        "status": "CoinEx default taker fee as shown in the CoinEx API v2 documentation example; used for all OF2 evaluations; not verified for any account"
+      }
+    }
+  }
+}
