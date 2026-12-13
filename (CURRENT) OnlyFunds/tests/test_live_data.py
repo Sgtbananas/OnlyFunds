@@ -261,3 +261,76 @@ def test_long_gap_backfilled_in_pages_never_fabricated():
     df = lm.refresh_candles("BTCUSDT")
     assert len(df) == 1501 and lm.health["recovered_candles"] == 1497
     assert lm.buffers["BTCUSDT"].missing_in_last(5000) == 2500 - 1500  # still missing, not invented
+
+
+# ------------------------------------------------------------------ clock sync provenance
+class _Mono:
+    """Controllable monotonic clock for the client's re-sync decisions."""
+    def __init__(self, t):
+        self.t = t
+
+    def monotonic(self):
+        return self.t
+
+    def __getattr__(self, name):
+        return getattr(_time, name)
+
+
+def _expired_client(monkeypatch, responses, mono_t=100_000.0):
+    c = L.BinancePublicClient(session=Session(responses), sleep=lambda s: None, min_interval=0, max_retries=1)
+    mono = _Mono(mono_t)
+    monkeypatch.setattr(L, "time", mono)
+    monkeypatch.setattr(L, "utc_now_ms", lambda: 2 * H)
+    c._synced_at = mono_t - 3601.0                     # last sync expired
+    return c, mono
+
+
+def test_successful_sync_marks_exchange_clock(monkeypatch):
+    c, _ = _expired_client(monkeypatch, [Resp({"serverTime": 3 * H})])
+    assert c.clock_source == "local-fallback"          # never synced yet
+    assert c.now_ms() == 3 * H
+    assert c.clock_source == "exchange-synced" and c.time_offset_ms == H
+    assert c.stats["time_sync_failures"] == 0 and c.last_time_sync_error is None
+
+
+def test_network_sync_failure_is_logged_counted_and_flagged(monkeypatch, caplog):
+    c, _ = _expired_client(monkeypatch, [L.requests.ConnectionError("down")])
+    with caplog.at_level("WARNING", logger=L.logger.name):
+        assert c.now_ms() == 2 * H                     # still returns the local clock
+    assert c.stats["time_sync_failures"] == 1
+    assert c.clock_source == "local-fallback" and "network error" in c.last_time_sync_error
+    assert any("now_ms" in r.getMessage() and "local-fallback" in r.getMessage() for r in caplog.records)
+
+
+def test_failure_after_success_keeps_stale_offset(monkeypatch, caplog):
+    c, mono = _expired_client(monkeypatch, [Resp({"serverTime": 3 * H}), Resp(None, status=503)])
+    c.now_ms()
+    mono.t += 3601.0                                   # sync expires again
+    with caplog.at_level("WARNING", logger=L.logger.name):
+        assert c.now_ms() == 3 * H                     # old exchange offset still applied
+    assert c.clock_source == "stale-offset" and c.time_offset_ms == H
+    assert c.stats["time_sync_failures"] == 1 and "HTTP 503" in c.last_time_sync_error
+    assert any("stale-offset" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("payload", [{}, {"serverTime": "soon"}, {"serverTime": None}, {"serverTime": True}, []])
+def test_malformed_server_time_raises_and_counts_as_sync_failure(monkeypatch, payload):
+    c = client([Resp(payload)])
+    with pytest.raises(L.FeedError, match="server_time_ms"):
+        c.server_time_ms()
+    c2, _ = _expired_client(monkeypatch, [Resp(payload)])
+    assert c2.now_ms() == 2 * H
+    assert c2.stats["time_sync_failures"] == 1 and "server_time_ms" in c2.last_time_sync_error
+    assert c2.clock_source == "local-fallback" and c2.time_offset_ms == 0
+
+
+def test_failed_sync_is_throttled_then_retried(monkeypatch):
+    c, mono = _expired_client(monkeypatch, [L.requests.Timeout("t"), Resp({"serverTime": 3 * H})])
+    c.now_ms()
+    for _ in range(5):                                 # within the throttle window: no new requests
+        mono.t += 10
+        c.now_ms()
+    assert len(c.session.calls) == 1 and c.stats["time_sync_failures"] == 1
+    mono.t += L.SYNC_FAILURE_RETRY_S                   # window passed: one retry, which succeeds
+    assert c.now_ms() == 3 * H
+    assert len(c.session.calls) == 2 and c.clock_source == "exchange-synced" and c.last_time_sync_error is None

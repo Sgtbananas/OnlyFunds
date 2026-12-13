@@ -39,6 +39,7 @@ WS_BASE = "wss://stream.binance.com:9443/stream?streams="
 ALLOWED_PATHS = frozenset({"/api/v3/time", "/api/v3/klines", "/api/v3/ticker/bookTicker", "/api/v3/depth",
                            "/api/v3/ticker/24hr"})
 WEIGHT_LIMIT_PER_MIN = 6000  # Binance spot REQUEST_WEIGHT limit (exchangeInfo); we stay well below it
+SYNC_FAILURE_RETRY_S = 60     # after a failed clock sync, wait this long before trying again
 
 
 class StaleDataError(RuntimeError):
@@ -64,24 +65,44 @@ class BinancePublicClient:
         self.used_weight = 0
         self._last = 0.0
         self._lock = threading.Lock()
-        self.stats = {"requests": 0, "retries": 0, "rate_limited": 0, "errors": 0}
+        self.stats = {"requests": 0, "retries": 0, "rate_limited": 0, "errors": 0, "time_sync_failures": 0}
         self.time_offset_ms = 0          # Binance server time - local time
         self._synced_at = 0.0
+        # Clock provenance: "exchange-synced" after a good sync, "local-fallback" if never synced (offset 0),
+        # "stale-offset" if the latest re-sync failed and an older exchange offset is still in use.
+        self.clock_source = "local-fallback"
+        self.last_time_sync_error: Optional[str] = None
+        self._sync_failed_at: Optional[float] = None
 
     def now_ms(self) -> int:
         """Exchange-aligned clock, used to decide whether a candle is complete."""
-        if time.monotonic() - self._synced_at > 3600:
+        mono = time.monotonic()
+        retry_due = self._sync_failed_at is None or mono - self._sync_failed_at >= SYNC_FAILURE_RETRY_S
+        if mono - self._synced_at > 3600 and retry_due:
             try:
                 self.sync_time()
-            except FeedError:
-                pass
+            except FeedError as exc:
+                self._sync_failed_at = mono
+                self.stats["time_sync_failures"] += 1
+                self.last_time_sync_error = str(exc)
+                self.clock_source = "stale-offset" if self._ever_synced else "local-fallback"
+                logger.warning("BinancePublicClient.now_ms: exchange clock sync failed (%s); using %s offset %d ms; "
+                               "next attempt in %ds", exc, self.clock_source, self.time_offset_ms,
+                               SYNC_FAILURE_RETRY_S)
         return utc_now_ms() + self.time_offset_ms
+
+    @property
+    def _ever_synced(self) -> bool:
+        return self.clock_source in ("exchange-synced", "stale-offset")
 
     def sync_time(self) -> int:
         t0 = utc_now_ms()
         server = self.server_time_ms()
         self.time_offset_ms = server - (t0 + utc_now_ms()) // 2
         self._synced_at = time.monotonic()
+        self._sync_failed_at = None
+        self.last_time_sync_error = None
+        self.clock_source = "exchange-synced"
         return self.time_offset_ms
 
     def _get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Any:
@@ -131,7 +152,15 @@ class BinancePublicClient:
         raise last_exc or FeedError(f"request to {path} failed")
 
     def server_time_ms(self) -> int:
-        return int(self._get("/api/v3/time")["serverTime"])
+        payload = self._get("/api/v3/time")
+        value = payload.get("serverTime") if isinstance(payload, dict) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise FeedError(f"server_time_ms: malformed /api/v3/time payload (serverTime missing or invalid): "
+                            f"{str(payload)[:200]}")
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            raise FeedError(f"server_time_ms: non-numeric serverTime {value!r} in /api/v3/time payload") from None
 
     def klines(self, symbol: str, interval: str, limit: int = 500, now_ms: Optional[int] = None) -> pd.DataFrame:
         if interval not in INTERVAL_SECONDS:
