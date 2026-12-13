@@ -26,12 +26,32 @@ def read_json(path: str) -> Any:
 
 
 def r_stats(r: pd.Series, pnl: pd.Series = None) -> Dict[str, Any]:
-    r = r.dropna().astype(float)
+    """R statistics over finite r_multiple values.
+
+    Missing/NaN/inf r_multiple entries (e.g. legacy trades closed with risk_amount 0, for which
+    positions.close_trade_record emits NaN) are not silently dropped: they are counted and reported
+    as ``excluded_invalid_r`` with a ``note``. Non-numeric values raise ValueError.
+    """
+    r = pd.Series(r, dtype=object) if not isinstance(r, pd.Series) else r
+    numeric = pd.to_numeric(r, errors="coerce")
+    bad = r[numeric.isna() & r.notna()]
+    if len(bad):
+        raise ValueError(f"r_stats: non-numeric r_multiple value {bad.iloc[0]!r} at index {bad.index[0]!r} "
+                         f"({len(bad)} non-numeric of {len(r)} entries)")
+    numeric = numeric.astype(float)
+    finite_mask = np.isfinite(numeric.to_numpy())
+    excluded = int((~finite_mask).sum())
+    r = numeric[finite_mask]
+    extra: Dict[str, Any] = {}
+    if excluded:
+        extra = {"excluded_invalid_r": excluded,
+                 "note": f"{excluded} trade(s) excluded from R statistics: r_multiple missing, NaN or infinite "
+                         "(e.g. legacy trades closed with risk_amount 0)"}
     if r.empty:
-        return {"trades": 0}
+        return {"trades": 0, **extra}
     wins, losses = r[r > 0], r[r <= 0]
     gross_loss = -losses.sum()
-    return {"trades": int(len(r)), "expectancy_r": float(r.mean()), "win_rate_pct": float((r > 0).mean() * 100),
+    return {**extra, "trades": int(len(r)), "expectancy_r": float(r.mean()), "win_rate_pct": float((r > 0).mean() * 100),
             "avg_win_r": float(wins.mean()) if len(wins) else 0.0, "avg_loss_r": float(losses.mean()) if len(losses) else 0.0,
             "profit_factor_r": float(wins.sum() / gross_loss) if gross_loss > 0 else float("inf") if len(wins) else 0.0,
             "total_r": float(r.sum()), "max_drawdown_r": float((r.cumsum().cummax() - r.cumsum()).max())}
