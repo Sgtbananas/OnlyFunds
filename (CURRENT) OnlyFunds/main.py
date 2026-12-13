@@ -27,7 +27,7 @@ try:
 except ImportError:
     pass
 
-from core import autotune, dashboard, evaluation, model_integrity, project_status, venues
+from core import autotune, dashboard, evaluation, model_integrity, project_status, venues, whats_new
 from core.backtester import run_backtest, run_out_of_sample
 from core.coinex_client import INTERVAL_MAP, top_usdt_markets
 from core.core_data import fetch_klines, get_client, normalize_ohlcv, venue_min_notional
@@ -260,6 +260,26 @@ st.sidebar.caption(f"Risk/trade {paper_settings.risk.risk_per_trade:.2%} · max 
 
 # ------------------------------------------------------------------- tabs
 st.title("📈 OnlyFunds 2")
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _whats_new_rows() -> list[tuple[str, str]]:
+    # WhatsNewError is not cached by st.cache_data, so a failure is retried on the next rerun.
+    return [(f"{c.when:%Y-%m-%d %H:%M}", c.subject)
+            for c in whats_new.recent_commits(APP_ROOT, limit=10, timeout=5.0)]
+
+
+def _md_escape(text: str) -> str:
+    return "".join("\\" + ch if ch in "\\`*_{}[]<>()#+-.!|~$" else ch for ch in text)
+
+
+with st.expander("What's new", expanded=True):
+    try:
+        st.markdown("\n".join(f"- `{when}` {_md_escape(subject)}" for when, subject in _whats_new_rows()))
+    except whats_new.WhatsNewError as exc:
+        log.warning("What's new panel unavailable: %s", exc)
+        st.warning(f"What's new could not be shown: {exc}")
+
 tab_market, tab_bt, tab_paper, tab_ml, tab_research, tab_status = st.tabs(
     ["Market", "Backtest", "Paper trading", "ML & optimisation", "Research", "Risk & status"])
 
