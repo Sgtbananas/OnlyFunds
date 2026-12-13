@@ -169,8 +169,52 @@ def shortlist_benchmark(state_dir: str) -> dict | None:
     except (ValueError, TypeError, KeyError) as exc:
         raise ProjectStatusError(f"project_status.shortlist_benchmark: {path}: malformed report: "
                                  f"{type(exc).__name__}: {exc}") from exc
+    try:
+        out["chart"], out["chart_error"] = shortlist_chart_rows(data["results"], path), None
+    except ProjectStatusError as exc:
+        out["chart"], out["chart_error"] = [], str(exc)
     md = os.path.join(os.path.dirname(path), "SHORTLIST_LATEST.md")
     return dict(out, text=_read(md) or "", path=path, modified=_modified(path))
+
+
+SHORTLIST_SERIES = ("trial", "USDT", "BTC buy-and-hold")
+
+
+def shortlist_chart_rows(results: list, path: str) -> list[dict]:
+    """Long-form bars {trial, window, series, ROI %} for the shortlist chart: per trial, its own ROI, USDT held and
+    BTC buy-and-hold in DEV and VAL, and its own ROI and USDT on the holdout coins (the report has no BTC figure
+    there). Raises ProjectStatusError naming the file, the trial and the missing or non-numeric figure."""
+    if not isinstance(results, list) or not results:
+        raise ProjectStatusError(f"project_status.shortlist_chart_rows: {path}: 'results' must be a non-empty list, "
+                                 f"got {type(results).__name__}")
+    rows = []
+    for i, r in enumerate(results):
+        trial = r.get("trial_id") if isinstance(r, dict) else None
+        label = trial if isinstance(trial, str) and trial else f"result #{i}"
+
+        def figure(*keys):
+            node = r
+            for key in keys:
+                if not isinstance(node, dict) or key not in node:
+                    raise ProjectStatusError(f"project_status.shortlist_chart_rows: {path}: {label}: missing "
+                                             f"{'.'.join(keys)}")
+                node = node[key]
+            if isinstance(node, bool) or not isinstance(node, (int, float)) or node != node:
+                raise ProjectStatusError(f"project_status.shortlist_chart_rows: {path}: {label}: "
+                                         f"{'.'.join(keys)} is not a number: {node!r}")
+            return round(float(node), 1)
+
+        if label != trial:
+            raise ProjectStatusError(f"project_status.shortlist_chart_rows: {path}: {label}: missing trial_id")
+        for window in ("DEV", "VAL"):
+            for series, key in zip(SHORTLIST_SERIES, ("strategy", "usdt", "btc")):
+                rows.append({"trial": trial, "window": window, "series": series,
+                             "ROI %": figure("windows", window, key, "roi_pct")})
+        rows.append({"trial": trial, "window": "holdout", "series": "trial",
+                     "ROI %": figure("holdout_return_pct")})
+        rows.append({"trial": trial, "window": "holdout", "series": "USDT",
+                     "ROI %": figure("usdt_full_period_pct")})
+    return rows
 
 
 def forward_deployments(state_dir: str) -> list[dict]:

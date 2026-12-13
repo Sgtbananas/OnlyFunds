@@ -152,3 +152,61 @@ def test_shortlist_benchmark_reads_report_and_rejects_malformed(tmp_path):
     with pytest.raises(ps.ProjectStatusError, match="malformed report") as err:
         ps.shortlist_benchmark(root)
     assert path in str(err.value)
+
+
+def chart_result(trial="EXP-000235"):
+    def w(roi, usdt, btc):
+        return {"strategy": {"roi_pct": roi, "max_dd_pct": 5.0}, "usdt": {"roi_pct": usdt, "max_dd_pct": 0.0},
+                "btc": {"roi_pct": btc, "max_dd_pct": 26.0}, "btc_same_exposure": {"roi_pct": 1.0}}
+    return {"trial_id": trial, "spec": {"family": "rs_exits"}, "avg_exposure_pct": 4.4, "holdout_return_pct": 15.24,
+            "usdt_full_period_pct": 0.0, "beats_usdt": True, "verdict": "step 1 passed; does not beat BTC",
+            "windows": {"DEV": w(8.0, 0.0, 120.5), "VAL": w(12.04, 0.0, 466.0)}}
+
+
+def test_shortlist_chart_rows_one_group_per_trial_with_usdt_and_btc():
+    rows = ps.shortlist_chart_rows([chart_result("A"), chart_result("B")], "x.json")
+    assert len(rows) == 16                                    # per trial: 3 bars in DEV, 3 in VAL, 2 on holdout
+    a = {(r["window"], r["series"]): r["ROI %"] for r in rows if r["trial"] == "A"}
+    assert a == {("DEV", "trial"): 8.0, ("DEV", "USDT"): 0.0, ("DEV", "BTC buy-and-hold"): 120.5,
+                 ("VAL", "trial"): 12.0, ("VAL", "USDT"): 0.0, ("VAL", "BTC buy-and-hold"): 466.0,
+                 ("holdout", "trial"): 15.2, ("holdout", "USDT"): 0.0}
+
+
+@pytest.mark.parametrize("break_it, message", [
+    (lambda r: r["windows"]["VAL"].pop("btc"), "EXP-000235: missing windows.VAL.btc.roi_pct"),
+    (lambda r: r.pop("usdt_full_period_pct"), "EXP-000235: missing usdt_full_period_pct"),
+    (lambda r: r.update(holdout_return_pct=None), "holdout_return_pct is not a number: None"),
+    (lambda r: r["windows"]["DEV"]["usdt"].update(roi_pct="0.0"), "windows.DEV.usdt.roi_pct is not a number"),
+    (lambda r: r["windows"]["DEV"]["strategy"].update(roi_pct=float("nan")), "is not a number: nan"),
+    (lambda r: r["windows"]["DEV"]["strategy"].update(roi_pct=True), "is not a number: True"),
+    (lambda r: r.pop("trial_id"), "result #0: missing trial_id"),
+])
+def test_shortlist_chart_rows_rejects_missing_and_non_numeric(break_it, message):
+    r = chart_result()
+    break_it(r)
+    with pytest.raises(ps.ProjectStatusError, match="shortlist_chart_rows") as err:
+        ps.shortlist_chart_rows([r], "some/SHORTLIST_LATEST.json")
+    assert message in str(err.value) and "some/SHORTLIST_LATEST.json" in str(err.value)
+
+
+def test_shortlist_chart_rows_rejects_empty_or_non_list():
+    for bad in ([], None, {"a": 1}):
+        with pytest.raises(ps.ProjectStatusError, match="non-empty list"):
+            ps.shortlist_chart_rows(bad, "x.json")
+    with pytest.raises(ps.ProjectStatusError, match="result #0"):
+        ps.shortlist_chart_rows(["not a dict"], "x.json")
+
+
+def test_shortlist_benchmark_returns_chart_or_visible_chart_error(tmp_path):
+    root = str(tmp_path)
+    doc = {"generated": "2026-12-07T10:00:00+00:00", "usdt_apy": 0.0, "results": [chart_result()],
+           "passed_usdt": 1, "passed_both": 0}
+    write(root, "research_shortlist/SHORTLIST_LATEST.json", json.dumps(doc))
+    s = ps.shortlist_benchmark(root)
+    assert s["chart_error"] is None and len(s["chart"]) == 8
+    del doc["results"][0]["windows"]["DEV"]["btc"]
+    doc["results"][0]["windows"]["DEV"]["btc_same_exposure"] = {"roi_pct": 1.0}
+    path = write(root, "research_shortlist/SHORTLIST_LATEST.json", json.dumps(doc))
+    s = ps.shortlist_benchmark(root)                       # the table still reads; the chart says what is wrong
+    assert len(s["rows"]) == 1 and s["chart"] == []
+    assert "missing windows.DEV.btc.roi_pct" in s["chart_error"] and path in s["chart_error"]

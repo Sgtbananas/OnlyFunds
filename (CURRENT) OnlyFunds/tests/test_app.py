@@ -104,6 +104,35 @@ def test_research_tab_shows_shortlist_against_usdt_and_btc(app_env):
     assert any("Shortlist against USDT and BTC unavailable" in e.value for e in at.error)
 
 
+def shortlist_doc(btc_val=466.0):
+    def w(roi, btc):
+        return {"strategy": {"roi_pct": roi, "max_dd_pct": 5.0}, "usdt": {"roi_pct": 0.0, "max_dd_pct": 0.0},
+                "btc": {"roi_pct": btc, "max_dd_pct": 26.0}, "btc_same_exposure": {"roi_pct": 1.0}}
+    result = {"trial_id": "EXP-000235", "spec": {"family": "rs_exits"}, "avg_exposure_pct": 4.4,
+              "holdout_return_pct": 15.2, "usdt_full_period_pct": 0.0, "beats_usdt": True,
+              "verdict": "step 1 passed; does not beat BTC", "windows": {"DEV": w(8.0, 120.0), "VAL": w(12.0, btc_val)}}
+    return {"generated": "2026-12-07T10:00:00+00:00", "usdt_apy": 0.0, "results": [result], "passed_usdt": 1,
+            "passed_both": 0}
+
+
+def test_research_tab_draws_shortlist_chart_or_says_why_not(app_env):
+    folder = app_env / "state" / "research_shortlist"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "SHORTLIST_LATEST.json").write_text(json.dumps(shortlist_doc()), encoding="utf-8")
+    at = run_app()
+    charts = [json.loads(c.proto.spec) for c in at.get("plotly_chart")]
+    shortlist = [c for c in charts if "against holding USDT and BTC" in json.dumps(c.get("layout", {}).get("title"))]
+    assert len(shortlist) == 1
+    assert {t["name"] for t in shortlist[0]["data"]} == {"trial", "USDT", "BTC buy-and-hold"}
+    assert any("holdout coins" in c.value for c in at.caption)
+    assert not any("Shortlist chart not drawn" in w.value for w in at.warning)
+    (folder / "SHORTLIST_LATEST.json").write_text(json.dumps(shortlist_doc(btc_val="466")), encoding="utf-8")
+    at = run_app()
+    assert any("Shortlist chart not drawn" in w.value and "windows.VAL.btc.roi_pct is not a number" in w.value
+               for w in at.warning)
+    assert any("Step 1 (beat holding USDT)" in i.value for i in at.info)    # the summary and table still show
+
+
 def test_backtest_from_ui(app_env):
     at = run_app()
     button(at, "▶ Run backtest").click().run()

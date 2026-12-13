@@ -15,6 +15,7 @@ import time
 from logging.handlers import RotatingFileHandler
 
 import pandas as pd
+import plotly.express as px
 import streamlit as st
 
 APP_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -916,6 +917,18 @@ def show_shortlist(s: dict) -> None:
     (st.success if s["passed_both"] else st.info if s["passed_usdt"] else st.warning)(
         f"Step 1 (beat holding USDT): **{s['passed_usdt']} of {n}**. Step 2 (also beat holding BTC): "
         f"**{s['passed_both']} of {n}**.")
+    if s.get("chart_error"):
+        st.warning(f"Shortlist chart not drawn: {s['chart_error']}")
+    elif not s.get("chart"):
+        st.warning(f"Shortlist chart not drawn: no chart figures were read from {s.get('path', 'the report')}.")
+    else:
+        fig = px.bar(pd.DataFrame(s["chart"]), x="trial", y="ROI %", color="series", barmode="group",
+                     facet_col="window", category_orders={"window": ["DEV", "VAL", "holdout"],
+                                                          "series": list(project_status.SHORTLIST_SERIES)},
+                     title="Each trial's ROI against holding USDT and BTC (ROI counted in USDT)")
+        fig.update_xaxes(title_text="")
+        st.plotly_chart(fig, use_container_width=True)
+        st.caption("Holdout shows the trial against USDT only: the report does not measure BTC on the holdout coins.")
     st.dataframe(pd.DataFrame(s["rows"]), use_container_width=True, hide_index=True)
     st.caption(f"Generated {s['generated']}; USDT held at {s['usdt_apy'] * 100:.1f}% a year. ROI is counted in USDT. "
                "'In coins' is the share of time money was in coins rather than USDT. DEV = 2019-22, VAL = 2023-24. "
