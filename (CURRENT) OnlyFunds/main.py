@@ -469,9 +469,17 @@ def render_paper(trader: PaperTrader) -> None:
         st.error("Kill switch is ACTIVE — no new entries. Clear it in 'Risk & status' when ready.")
     if m["ml_filter"] == "unvalidated":
         st.warning("ML filter in use is NOT validated (not independently verified); experimental account only.")
-    if led["equity_history"]:
-        st.plotly_chart(dashboard.equity_chart(pd.DataFrame(led["equity_history"]), "Paper equity"),
-                        use_container_width=True)
+    try:
+        eq_frame = dashboard.paper_equity_frame(led.get("equity_history", []))
+    except ValueError as exc:
+        st.error(f"Paper equity chart cannot be drawn: {exc}")
+    else:
+        if eq_frame.empty:
+            st.info("No equity history yet: the chart appears after the first completed paper step.")
+        else:
+            st.plotly_chart(dashboard.equity_chart(eq_frame, "Paper equity"), use_container_width=True)
+            st.caption(f"{len(eq_frame)} equity point(s) from {eq_frame['time'].iloc[0]:%Y-%m-%d %H:%M} to "
+                       f"{eq_frame['time'].iloc[-1]:%Y-%m-%d %H:%M} UTC; lower panel is drawdown from the running peak.")
     st.markdown("**Open positions**")
     if led["positions"]:
         rows = []

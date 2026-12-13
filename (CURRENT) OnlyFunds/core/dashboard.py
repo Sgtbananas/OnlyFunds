@@ -1,6 +1,7 @@
 """Plotly chart builders for the Streamlit UI (no Streamlit calls here)."""
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import pandas as pd
@@ -51,14 +52,63 @@ def price_chart(sig: pd.DataFrame, pair: str, trades: Optional[pd.DataFrame] = N
     return fig
 
 
+def paper_equity_frame(history) -> pd.DataFrame:
+    """Validate a paper ledger's ``equity_history`` and return it as a chartable frame.
+
+    Returns columns time (UTC datetime), equity (float), peak (running max) and drawdown_pct
+    (<= 0, percent below the running peak), sorted by time. An empty list gives an empty frame
+    with those columns. Raises ValueError naming the bad row indexes and the condition when
+    ``history`` is not a list or any row is malformed; nothing is dropped silently.
+    """
+    cols = ["time", "equity", "peak", "drawdown_pct"]
+    if not isinstance(history, list):
+        raise ValueError(f"paper_equity_frame: equity_history must be a list, got {type(history).__name__}")
+    if not history:
+        return pd.DataFrame(columns=cols)
+    problems: dict[str, list[int]] = {}
+    times, values = [], []
+    for i, row in enumerate(history):
+        if not isinstance(row, dict) or "time" not in row or "equity" not in row:
+            problems.setdefault("not a dict with 'time' and 'equity'", []).append(i)
+            continue
+        t = pd.to_datetime(row["time"], errors="coerce", utc=True) if isinstance(row["time"], str) else pd.NaT
+        if pd.isna(t):
+            problems.setdefault("time is not a parseable ISO timestamp", []).append(i)
+        eq = row["equity"]
+        if isinstance(eq, bool) or not isinstance(eq, (int, float)):
+            problems.setdefault("equity is not a number", []).append(i)
+        elif not math.isfinite(eq) or eq < 0:
+            problems.setdefault("equity is not a finite non-negative number", []).append(i)
+        times.append(t)
+        values.append(eq)
+    if problems:
+        detail = "; ".join(f"{cond}: rows {idx[:20]}{' ...' if len(idx) > 20 else ''}"
+                           for cond, idx in problems.items())
+        raise ValueError(f"paper_equity_frame: {sum(map(len, problems.values()))} malformed equity_history "
+                         f"row(s) of {len(history)}: {detail}")
+    df = pd.DataFrame({"time": times, "equity": [float(v) for v in values]})
+    df = df.sort_values("time", kind="stable").reset_index(drop=True)
+    df["peak"] = df["equity"].cummax()
+    # A zero peak (account always at 0) has no drawdown to measure; report 0 rather than dividing by zero.
+    df["drawdown_pct"] = [(e / p - 1.0) * 100.0 if p > 0 else 0.0 for e, p in zip(df["equity"], df["peak"])]
+    return df[cols]
+
+
 def equity_chart(equity: pd.DataFrame, title: str = "Equity", x_col: str = "time") -> go.Figure:
-    fig = go.Figure()
+    """Equity and running peak; also a drawdown panel when ``equity`` has a ``drawdown_pct`` column."""
+    with_dd = "drawdown_pct" in equity.columns
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3], vertical_spacing=0.05) \
+        if with_dd else go.Figure()
+    pos = dict(row=1, col=1) if with_dd else {}
     if len(equity):
         x = pd.to_datetime(equity[x_col], errors="coerce") if x_col in equity else equity.index
-        fig.add_trace(go.Scatter(x=x, y=equity["equity"], name="equity", line=dict(color="#2980b9")))
+        fig.add_trace(go.Scatter(x=x, y=equity["equity"], name="equity", line=dict(color="#2980b9")), **pos)
         peak = equity["equity"].cummax()
-        fig.add_trace(go.Scatter(x=x, y=peak, name="peak", line=dict(color="gray", width=0.8, dash="dot")))
-    fig.update_layout(title=title, height=320, margin=dict(l=10, r=10, t=40, b=10))
+        fig.add_trace(go.Scatter(x=x, y=peak, name="peak", line=dict(color="gray", width=0.8, dash="dot")), **pos)
+        if with_dd:
+            fig.add_trace(go.Scatter(x=x, y=equity["drawdown_pct"], name="drawdown %", fill="tozeroy",
+                                     line=dict(color=DOWN, width=1)), row=2, col=1)
+    fig.update_layout(title=title, height=420 if with_dd else 320, margin=dict(l=10, r=10, t=40, b=10))
     return fig
 
 
