@@ -106,8 +106,7 @@ def main(argv=None) -> int:
                              min_notional=settings.risk.min_notional)
     want_ml = bool(settings.use_ml)
     model_path = os.path.join(STATE_DIR, "ml_filter.pkl")
-    ml = resolve_ml_bundle(settings.mode, want_ml,
-                           lambda: load_bundle(model_path) if model_integrity.verified(model_path) else None)
+    ml = resolve_ml_bundle(settings.mode, want_ml, lambda: load_bundle(model_path))   # load_bundle checks one snapshot
     if want_ml:   # same rule as the Streamlit app
         (logging.info if ml.status == "validated" else logging.warning)("ML filter: %s", ml.reason)
     settings.use_ml, bundle = ml.use_ml, ml.bundle

@@ -141,6 +141,8 @@ def data_feed(state_dir: str) -> Dict[str, Any]:
             "ws_reconnects": last.get("ws_reconnects"), "ws_malformed": last.get("ws_malformed"),
             "stale_quotes": last.get("stale_quotes"), "rest_backfills": last.get("rest_backfills"),
             "rest": last.get("rest"),
+            "exchange_clock": last.get("clock") or {"state": "not_recorded", "verified": False},
+            "samples_without_verified_clock": sum(1 for r in rows if (r.get("clock") or {}).get("verified") is not True),
             "candles": {s: {k: b.get(k) for k in ("rows", "gaps", "missing_candles", "rejected", "duplicates")}
                         for s, b in buf.items()}}
 

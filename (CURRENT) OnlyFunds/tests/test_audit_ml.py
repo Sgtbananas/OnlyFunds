@@ -70,4 +70,8 @@ def test_old_model_versions_are_ignored(tmp_path):
     import joblib
     path = tmp_path / "m.pkl"
     joblib.dump({"model": None, "features": [], "report": {"version": 2}}, path)
-    assert ml_filter.load_bundle(str(path)) is None
+    from core import model_integrity
+    with pytest.raises(model_integrity.ModelRefused, match="fingerprint"):      # not fingerprinted: refused, never "no model"
+        ml_filter.load_bundle(str(path))
+    model_integrity.record(str(path))
+    assert ml_filter.load_bundle(str(path)) is None                             # fingerprinted but an old version: ignored, as before

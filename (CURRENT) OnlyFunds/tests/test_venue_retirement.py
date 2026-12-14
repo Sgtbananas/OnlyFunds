@@ -289,7 +289,11 @@ def test_market_data_without_a_venue_uses_saved_candles_or_refuses(tmp_path, mon
     monkeypatch.setattr(core_data, "_client", None)
     with pytest.raises(venues.VenueRetired):
         core_data.fetch_klines("BTCUSDT", "1h", 10)
-    core_data.save_data(pd.DataFrame({"created_at": [1, 2], "Close": [10.0, 11.0]}), "BTCUSDT", "1h")
+    with pytest.raises(cx.CandleDataError, match="missing .*Open"):              # an incomplete candle table is refused, not cached
+        core_data.save_data(pd.DataFrame({"created_at": [1, 2], "Close": [10.0, 11.0]}), "BTCUSDT", "1h")
+    opens = [1735689600000, 1735693200000]
+    core_data.save_data(pd.DataFrame({"created_at": opens, "timestamp": pd.to_datetime(opens, unit="ms", utc=True), "Open": [10.0, 11.0],
+                                      "High": [12.0, 12.0], "Low": [9.0, 10.0], "Close": [10.0, 11.0], "Volume": [1.0, 1.0]}), "BTCUSDT", "1h")
     got = core_data.fetch_klines("BTCUSDT", "1h", 10)
     assert got.attrs["source"] == "cache" and len(got) == 2
     with pytest.raises(venues.VenueRetired):

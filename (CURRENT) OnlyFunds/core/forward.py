@@ -203,6 +203,7 @@ class ForwardPaperEngine:
                "candle": {k: (float(v) if k != "created_at" else int(v)) for k, v in df.iloc[-1][
                    ["created_at", "Open", "High", "Low", "Close", "Volume"]].items()},
                "candle_open_utc": str(df["timestamp"].iloc[-1]), "snapshot": snap,
+               "clock": df.attrs.get("clock") or {"state": "unavailable", "verified": False, "reasons": ["source_gives_no_clock_status"]},
                "regime": {k: (v if not isinstance(v, float) or v == v else None) for k, v in reg.items()},
                "signals": signals, "selection": {"strategy": sel.strategy, "reason": sel.reason}}
         day = self.now_fn().strftime("%Y-%m-%d")

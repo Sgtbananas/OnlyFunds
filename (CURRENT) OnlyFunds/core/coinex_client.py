@@ -28,12 +28,13 @@ import hmac
 import json
 import logging
 import math
+import numbers
 import os
 import re
 import threading
 import time
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlencode
 
@@ -213,6 +214,9 @@ class CoinExClient:
             payload = resp.json()
         except ValueError:
             raise CoinExError(None, f"Non-JSON response: {resp.text[:200]}", resp.status_code)
+        if not isinstance(payload, dict):
+            raise CoinExError(None, f"core.coinex_client._parse: response expected an object, got {describe_kind(payload)}",
+                              resp.status_code)
         code = payload.get("code")
         if code != 0:
             msg = str(payload.get("message", ""))
@@ -283,18 +287,26 @@ class CoinExClient:
         """OHLCV candles, oldest first, with a UTC ``timestamp`` column.
 
         ``drop_unclosed`` removes the still-forming last candle so decisions
-        are made only on completed bars.
+        are made only on completed bars. ``drop_unclosed=False`` is for display and research: the last bar may
+        still be forming and ``attrs["completed_only"]`` is False. A candle that opens after the clock
+        (``now_ms``, captured before the request) is always refused.
         """
         if interval not in INTERVAL_MAP:
             raise ValueError(f"Unsupported interval {interval}; use one of {list(INTERVAL_MAP)}")
+        context = f"core.coinex_client.get_klines: coinex {market} {interval}"
+        now_ms = candle_clock(now_ms, context)
         limit = int(max(1, min(MAX_KLINE_LIMIT, limit)))
         data = self._request("GET", "/spot/kline",
-                             params={"market": market, "period": INTERVAL_MAP[interval], "limit": limit}) or []
-        df = klines_to_frame(data)
+                             params={"market": market, "period": INTERVAL_MAP[interval], "limit": limit})
+        try:
+            df = klines_to_frame(data, context=context)
+            refuse_future_candles(df, now_ms, context)
+        except CandleDataError as exc:
+            raise CoinExError(None, str(exc)) from exc
         if drop_unclosed and not df.empty:
-            now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
             close_ms = df["created_at"] + INTERVAL_SECONDS[interval] * 1000
             df = df[close_ms <= now_ms].reset_index(drop=True)
+        df.attrs["completed_only"] = bool(drop_unclosed)
         return df
 
     def get_depth(self, market: str, limit: int = 20, interval: str = "0") -> Dict[str, Any]:
@@ -397,21 +409,146 @@ def format_decimal(x: float) -> str:
     return s or "0"
 
 
-def klines_to_frame(data: List[Dict[str, Any]]) -> pd.DataFrame:
+class CandleDataError(ValueError):
+    """Raw candle data that cannot be used. The whole batch is refused; no row is repaired or dropped."""
+
+
+CANDLE_FIELDS = ("created_at", "open", "high", "low", "close", "volume")
+MAX_CANDLE_MS = pd.Timestamp.max.value // 10 ** 6      # last whole millisecond the UTC conversion can represent
+_PLAIN_DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def describe_kind(value: Any) -> str:
+    """What an untrusted value is, without repeating its text."""
+    if value is None:
+        return "null"
+    if isinstance(value, (str, list, tuple, dict)):
+        return f"{type(value).__name__} of length {len(value)}"
+    return type(value).__name__
+
+
+def _candle_number(value: Any, where: str, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (str, numbers.Real)):
+        raise CandleDataError(f"{where}: {field} is not a number ({describe_kind(value)})")
+    try:
+        number = float(value)
+    except OverflowError:
+        number = math.inf
+    except ValueError:
+        number = None
+    if number is not None and not math.isfinite(number):
+        raise CandleDataError(f"{where}: {field} is not finite ({describe_kind(value)})")
+    if number is None or isinstance(value, str) and not _PLAIN_DECIMAL.fullmatch(value):
+        raise CandleDataError(f"{where}: {field} is not a plain decimal number ({describe_kind(value)})")
+    return number
+
+
+def _candle_time(value: Any, where: str) -> int:
+    """An exact whole millisecond from 0 to MAX_CANDLE_MS. Seconds are never guessed to be milliseconds."""
+    number = _candle_number(value, where, "created_at")
+    try:
+        exact = int(value) if isinstance(value, numbers.Integral) else Decimal(value if isinstance(value, str) else number)
+    except InvalidOperation:
+        raise CandleDataError(f"{where}: created_at is not a usable number ({describe_kind(value)})") from None
+    if not 0 <= exact <= MAX_CANDLE_MS:
+        raise CandleDataError(f"{where}: created_at {number!r} is outside 0 to {MAX_CANDLE_MS} milliseconds")
+    if exact != int(exact):
+        raise CandleDataError(f"{where}: created_at is not a whole number of milliseconds ({describe_kind(value)})")
+    return int(exact)
+
+
+def _validated_candles(data: Any, context: str) -> List[Dict[str, Any]]:
+    """Every row checked, in the order received, with ``created_at`` as an exact int and the other fields as received."""
+    if not isinstance(data, list):
+        raise CandleDataError(f"{context}: candles expected a list, got {describe_kind(data)}")
+    rows: List[Dict[str, Any]] = []
+    first_row: Dict[int, int] = {}
+    for i, row in enumerate(data):
+        where = f"{context} row {i}"
+        if not isinstance(row, dict):
+            raise CandleDataError(f"{where}: expected an object, got {describe_kind(row)}")
+        for field in CANDLE_FIELDS:
+            if field not in row:
+                raise CandleDataError(f"{where}: {field} is missing")
+        stamp = _candle_time(row["created_at"], where)
+        where = f"{where} (timestamp {stamp})"
+        fields = CANDLE_FIELDS + (("value",) if "value" in row else ())
+        number = {f: _candle_number(row[f], where, f) for f in fields[1:]}
+        for field in ("open", "high", "low", "close"):
+            if number[field] <= 0:
+                raise CandleDataError(f"{where}: {field} {number[field]!r} is not above zero")
+        for field in fields[5:]:
+            if number[field] < 0:
+                raise CandleDataError(f"{where}: {field} {number[field]!r} is negative")
+        if number["high"] < max(number["open"], number["low"], number["close"]):
+            raise CandleDataError(f"{where}: high {number['high']!r} is below open, low or close")
+        if number["low"] > min(number["open"], number["close"]):
+            raise CandleDataError(f"{where}: low {number['low']!r} is above open or close")
+        if rows and ("value" in row) != ("value" in rows[0]):
+            raise CandleDataError(f"{where}: value is {'present' if 'value' in row else 'missing'}, unlike row 0")
+        if stamp in first_row:
+            raise CandleDataError(f"{where}: created_at repeats row {first_row[stamp]}")
+        first_row[stamp] = i
+        rows.append(dict({f: row[f] for f in fields}, created_at=stamp))
+    return rows
+
+
+def klines_to_frame(data: List[Dict[str, Any]], *, context: str = "core.coinex_client.klines_to_frame") -> pd.DataFrame:
+    """Candles sorted by time. Any malformed or repeated row raises CandleDataError; an empty list gives an empty frame."""
     cols = ["timestamp", "created_at", "Open", "High", "Low", "Close", "Volume", "Value"]
-    if not data:
+    rows = _validated_candles(data, context)
+    if not rows:
+        logger.warning("%s: empty candle list", context)
         return pd.DataFrame(columns=cols)
-    df = pd.DataFrame(data)
+    df = pd.DataFrame(rows)
     df = df.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close",
                             "volume": "Volume", "value": "Value"})
     for c in ("Open", "High", "Low", "Close", "Volume", "Value"):
         if c in df.columns:
-            df[c] = pd.to_numeric(df[c], errors="coerce")
-    df["created_at"] = pd.to_numeric(df["created_at"]).astype("int64")
+            try:
+                df[c] = pd.to_numeric(df[c])
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise CandleDataError(f"{context}: {c.lower()} column cannot be stored ({type(exc).__name__})") from None
+    df["created_at"] = df["created_at"].astype("int64")
     df["timestamp"] = pd.to_datetime(df["created_at"], unit="ms", utc=True)
-    df = df.drop_duplicates("created_at").sort_values("created_at").reset_index(drop=True)
-    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    # pandas rounds some strings differently from float(), so the stored numbers are checked as well as the received ones.
+    for i, (o, h, low, c, v) in enumerate(zip(*(df[k].tolist() for k in ("Open", "High", "Low", "Close", "Volume")))):
+        extra = df["Value"].iloc[i] if "Value" in df.columns else 0
+        if not (0 < low <= min(o, c) and max(o, c) <= h < math.inf and 0 <= v < math.inf and 0 <= extra < math.inf):
+            raise CandleDataError(f"{context} row {i} (timestamp {rows[i]['created_at']}): open, high, low, close, volume or value "
+                                  "is not valid after conversion for storage")
+    df = df.sort_values("created_at").reset_index(drop=True)
     return df[[c for c in cols if c in df.columns]]
+
+
+def candle_interval_ms(interval: Any, context: str) -> int:
+    """Length of one candle in milliseconds. An unknown interval is refused, never assumed to be 5m."""
+    if not isinstance(interval, str) or interval not in INTERVAL_SECONDS:
+        shown = repr(interval[:20]) if isinstance(interval, str) else describe_kind(interval)
+        raise ValueError(f"{context}: unsupported interval {shown}; use one of {list(INTERVAL_SECONDS)}")
+    return INTERVAL_SECONDS[interval] * 1000
+
+
+def candle_clock(now_ms: Any, context: str) -> int:
+    """The one clock reading, in whole milliseconds, used for a whole request. ``None`` reads the system clock once."""
+    if now_ms is None:
+        try:
+            now_ms = int(time.time() * 1000)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{context}: the system clock is unusable ({type(exc).__name__})") from exc
+    if isinstance(now_ms, bool) or not isinstance(now_ms, numbers.Integral):
+        raise ValueError(f"{context}: now_ms is not a whole number of milliseconds ({describe_kind(now_ms)})")
+    if not 0 < now_ms <= MAX_CANDLE_MS:
+        raise ValueError(f"{context}: now_ms {int(now_ms)} is outside 1 to {MAX_CANDLE_MS} milliseconds")
+    return int(now_ms)
+
+
+def refuse_future_candles(frame: pd.DataFrame, now_ms: int, context: str) -> None:
+    """Refuse a validated frame holding a candle that opens after the clock. A bar that is still forming is allowed here."""
+    for i, stamp in enumerate(frame["created_at"].tolist()):
+        if stamp > now_ms:
+            raise CandleDataError(f"{context} row {i} in time order (timestamp {stamp}): opens {stamp - now_ms} ms after the "
+                                  f"clock {now_ms}; a future candle is never hidden or dropped")
 
 
 def top_usdt_markets(client: CoinExClient, limit: int = 200, min_quote_volume: float = 0.0,

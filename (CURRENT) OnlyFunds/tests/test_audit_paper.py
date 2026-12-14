@@ -71,8 +71,8 @@ def test_stop_found_in_replay_fills_at_current_price_if_worse(tmp_path):
     pos = t.positions[pair]
     m.i += 1
     # Next completed bar wicks through the stop; current price is far below it.
-    m.df.loc[m.i, ["Open", "High", "Low", "Close"]] = [pos.entry_price, pos.entry_price, pos.stop_loss * 0.99,
-                                                        pos.stop_loss * 0.95]
+    m.df.loc[m.i, ["Open", "High", "Low", "Close"]] = [pos.entry_price, pos.entry_price, pos.stop_loss * 0.94,
+                                                        pos.stop_loss * 0.95]   # low below close: a real candle (14 Dec)
     m.df.loc[m.i + 1, "Open"] = pos.stop_loss * 0.90
     out = t.step([pair])
     sell = [d for d in out if d["action"] == "SELL"][0]

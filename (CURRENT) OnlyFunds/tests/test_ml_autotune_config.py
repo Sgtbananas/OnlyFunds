@@ -66,6 +66,8 @@ def test_ml_does_not_claim_edge_on_random_walk(tmp_path):
     assert rep["validation_samples"] > 30
     assert type(rep["candidates_only"]) is bool
     assert rep["useful"] is False, f"random-walk data must not show an edge: {rep}"
+    from core import model_integrity
+    model_integrity.record(str(tmp_path / "m.pkl"))                             # every app caller that saves a model records it
     loaded = ml_filter.load_bundle(str(tmp_path / "m.pkl"))
     assert loaded["report"] == rep
     sig = ml_filter.generate_signals(frames["P0"])

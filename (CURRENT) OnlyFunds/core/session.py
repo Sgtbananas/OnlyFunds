@@ -299,7 +299,11 @@ class ForwardSession:
         live = getattr(self.engine, "live", None)
         if live is not None:
             checks["feed"] = live.feed_health()
-            checks["exchange_clock_offset_ms"] = getattr(getattr(live, "client", None), "time_offset_ms", None)
+            clock = checks["feed"].get("clock") or {"state": "unavailable", "verified": False,
+                                                    "reasons": ["feed_gives_no_clock_status"]}
+            checks["exchange_clock"] = clock
+            # an offset that the exchange did not confirm is not reported as one (0 used to mean both "equal" and "unknown")
+            checks["exchange_clock_offset_ms"] = clock.get("offset_ms") if clock.get("verified") is True else None
         led = getattr(getattr(self.engine, "trader", None), "reconcile", None)
         if led:
             checks["ledger_reconcile"] = led() or "consistent"

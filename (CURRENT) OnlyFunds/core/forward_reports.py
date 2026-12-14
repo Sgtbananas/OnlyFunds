@@ -75,11 +75,14 @@ def market_section(dep: str, start: pd.Timestamp, end: pd.Timestamp, every_s: fl
         out.update({"ws_reconnects": delta("ws_reconnects"), "ws_malformed": delta("ws_malformed"),
                     "stale_quote_incidents": delta("stale_quotes"), "rest_backfill_requests": delta("rest_backfills"),
                     "recovered_candles": delta("recovered_candles"),
+                    "exchange_clock": (last.get("clock") or {}).get("state", "not_recorded"),
+                    "samples_without_verified_clock": sum(1 for h in health if (h.get("clock") or {}).get("verified") is not True),
                     "rest": {k: (last.get("rest", {}).get(k, 0) - first.get("rest", {}).get(k, 0))
                              for k in ("requests", "retries", "rate_limited", "errors")},
                     "missing_candles_in_buffers": {s: b.get("missing_candles") for s, b in last.get("buffers", {}).items()},
                     "note": "counters reset when a new session starts; deltas are within-session"})
     if obs:
+        out["candles_without_verified_clock"] = sum(1 for o in obs if (o.get("clock") or {}).get("verified") is not True)
         sp = pd.DataFrame([{"pair": o["pair"], "spread_bps": (o.get("snapshot") or {}).get("spread_bps"),
                             "depth10": ((o.get("snapshot") or {}).get("depth_bid_usd") or {}).get("10bps"),
                             "lower_bound50": ((o.get("snapshot") or {}).get("depth_lower_bound") or {}).get("50bps"),

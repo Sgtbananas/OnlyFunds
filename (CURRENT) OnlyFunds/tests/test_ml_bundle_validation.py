@@ -312,6 +312,10 @@ def test_real_trained_bundle_from_train_filter_is_usable(tmp_path):
     """End to end with the existing implementation: train_filter -> save -> load_bundle -> status."""
     frames = {f"P{i}": synthetic_ohlcv(3000, seed=100 + i, cycle=0) for i in range(3)}
     ml_filter.train_filter(frames, save_path=str(tmp_path / "m.pkl"))
+    from core import model_integrity
+    with pytest.raises(model_integrity.ModelRefused, match="fingerprint"):      # saved but not recorded: refused
+        ml_filter.load_bundle(str(tmp_path / "m.pkl"))
+    model_integrity.record(str(tmp_path / "m.pkl"))                             # what every app caller that saves a model does
     loaded = ml_filter.load_bundle(str(tmp_path / "m.pkl"))
     assert loaded is not None and ml_bundle_problem(loaded) is None
     # v6: whatever its own report says, a freshly trained model is not independently verified
@@ -536,11 +540,15 @@ def test_trader_treats_an_unsubstantiated_claim_as_unvalidated(tmp_path, mode, o
 
 @pytest.mark.parametrize("report", [["useful", True], None, "useful=True", 7])
 def test_real_load_bundle_raises_on_a_non_dict_report(tmp_path, report):
-    """The defect as reported: core.ml_filter.load_bundle (unchanged) raises on such a file."""
+    """core.ml_filter.load_bundle refuses such a file by name, fingerprinted or not, and the paper path turns ML off."""
     import joblib
+    from core import model_integrity
     path = str(tmp_path / "ml_filter.pkl")
     joblib.dump({"model": None, "features": list(FEATURES), "report": report}, path)
-    with pytest.raises(AttributeError):
+    with pytest.raises(model_integrity.ModelRefused, match="fingerprint"):
+        ml_filter.load_bundle(path)
+    model_integrity.record(path)
+    with pytest.raises(model_integrity.ModelRefused, match="malformed bundle: 'report' is " + type(report).__name__):
         ml_filter.load_bundle(path)
     d = resolve_ml_bundle(APPROVED, True, lambda: ml_filter.load_bundle(path))     # the paper path catches it
     assert (d.bundle, d.status) == (None, "off") and "could not be loaded" in d.reason

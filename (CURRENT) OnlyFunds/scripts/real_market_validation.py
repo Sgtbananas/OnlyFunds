@@ -143,6 +143,21 @@ def stage_devval(a):
     return 0
 
 
+def load_carry_model(model_path):
+    """The ML model frozen as carried to TEST: one fingerprint-checked snapshot read with the ML allowlist
+    (``core.model_integrity.load_snapshot``); the checked object itself is returned, the path is never reopened.
+    A missing carried model, or any refusal, stops the TEST stage with the function, path and exact condition."""
+    try:
+        snap = model_integrity.load_snapshot(model_path, model_integrity.ML_FILTER_CLASSES)
+    except model_integrity.ModelRefused as exc:
+        raise SystemExit(f"real_market_validation.stage_test.load_carry_model: {model_path} failed its integrity "
+                         f"check and was not loaded ({exc})") from exc
+    if snap.status == "missing":
+        raise SystemExit(f"real_market_validation.stage_test.load_carry_model: {model_path}: the frozen decisions "
+                         f"carry this ML model to TEST but the file is missing; TEST not run")
+    return snap.model
+
+
 def stage_test(a):
     if not os.path.exists(FROZEN):
         print("Run --stage devval first (frozen decisions missing).")
@@ -163,11 +178,7 @@ def stage_test(a):
         for strat, c in frozen["candidates"].items():
             variants = [("fixed", None, None), ("tuned", c["tuned_dev_val"], None)]
             if c["ml_carry"]:
-                import joblib
-                model_path = os.path.join(OUT_DIR, f"ml_{strat}.pkl")
-                if not model_integrity.verified(model_path):
-                    raise SystemExit(f"{model_path} failed its integrity check and was not loaded.")
-                variants.append(("fixed+ML", None, joblib.load(model_path)))
+                variants.append(("fixed+ML", None, load_carry_model(os.path.join(OUT_DIR, f"ml_{strat}.pkl"))))
             for vname, params, bundle in variants:
                 if vname == "tuned" and not params:
                     continue

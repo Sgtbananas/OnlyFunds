@@ -57,11 +57,16 @@ def test_replaced_model_and_fingerprint_cannot_run_code(tmp_path, wrap):
 
 
 def test_load_model_reports_a_refusal_instead_of_no_model(tmp_path):
+    import ast
     source = open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "main.py"), encoding="utf-8").read()
-    assert "raise model_integrity.ModelRefused" in source
+    fn = next(n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.FunctionDef) and n.name == "load_model")
+    body = [n for n in fn.body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))]
+    assert [ast.dump(n) for n in body] == [ast.dump(ast.parse("def f(path): return load_bundle(path)").body[0].body[0])]
     path = str(tmp_path / "ml_filter.pkl")
     joblib.dump({"model": None}, path)
-    assert not model_integrity.verified(path)            # no fingerprint is refused, and main raises on that result
+    assert not model_integrity.verified(path)
+    with pytest.raises(model_integrity.ModelRefused, match="fingerprint"):      # main's loader raises: a refusal is never "no model"
+        ml_filter.load_bundle(path)
 
 
 def test_continuous_learning_records_the_model_it_saves():
@@ -74,12 +79,15 @@ def test_atr_tuner_loads_only_a_recorded_real_model(tmp_path):
     path = str(tmp_path / "atr.pkl")
     x, y = np.random.default_rng(1).normal(size=(40, 3)), np.random.default_rng(2).normal(size=40)
     joblib.dump(RandomForestRegressor(n_estimators=3, random_state=1).fit(x, y), path)
-    assert atr_tuner.load_atr_tuner(path) is None
+    with pytest.raises(model_integrity.ModelRefused, match="load_atr_tuner.*fingerprint"):      # not recorded: refused, never "no model"
+        atr_tuner.load_atr_tuner(path)
     model_integrity.record(path)
     assert atr_tuner.load_atr_tuner(path) is not None
     with open(path, "ab") as f:
         f.write(b"x")
-    assert atr_tuner.load_atr_tuner(path) is None
+    with pytest.raises(model_integrity.ModelRefused, match="load_atr_tuner.*fingerprint mismatch"):
+        atr_tuner.load_atr_tuner(path)
+    assert atr_tuner.load_atr_tuner(str(tmp_path / "none.pkl")) is None         # no file at all is still "no model"
 
 
 def test_reset_keeps_old_archive_but_does_not_inherit_its_drawdown(tmp_path):

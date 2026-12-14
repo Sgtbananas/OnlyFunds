@@ -7,15 +7,17 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import time
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
 import requests
 
-from core.coinex_client import INTERVAL_SECONDS, MarketInfo, klines_to_frame
+from core.coinex_client import (INTERVAL_SECONDS, CandleDataError, MarketInfo, candle_clock, describe_kind, klines_to_frame,
+                                refuse_future_candles)
 
 BASE_URL = "https://api.binance.com/api/v3"
 TIMEOUT_S = 10
@@ -24,12 +26,63 @@ INTERVALS = ("5m", "15m", "30m", "1h", "4h", "1d")
 ASSUMED_FEE_RATE = 0.002       # conservative placeholder; paper settings supply the fee actually charged
 DEFAULT_MIN_NOTIONAL = 5.0
 ALLOWED_PATHS = frozenset({"/exchangeInfo", "/klines", "/depth", "/ticker/24hr", "/ticker/price"})
+MIN_CANDLE_MS = 1_230_768_000_000      # 2009-01-01T00:00:00Z: no candle of this venue opens earlier
+_DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 logger = logging.getLogger(__name__)
 
 
 class BinanceMarketError(RuntimeError):
     """A public read failed or returned something unusable."""
+
+
+def _range_request(interval: str, start_ms: Any, end_ms: Any, now_ms: int, where: str) -> Tuple[int, int]:
+    """(interval in ms, number of candle times) for a completed, grid-aligned range of at most MAX_KLINES candles."""
+    step_ms = INTERVAL_SECONDS[interval] * 1000
+    for name, value in (("start_ms", start_ms), ("end_ms", end_ms)):
+        if isinstance(value, bool) or not isinstance(value, int) or value % step_ms or value < MIN_CANDLE_MS:
+            raise ValueError(f"{where}: {name} {value!r} is not a candle open time on the {interval} grid")
+    if end_ms < start_ms:
+        raise ValueError(f"{where}: end_ms is before start_ms")
+    count = (end_ms - start_ms) // step_ms + 1
+    if count > MAX_KLINES:
+        raise ValueError(f"{where}: {count} candle times exceed one request ({MAX_KLINES})")
+    if end_ms + step_ms > now_ms:
+        raise ValueError(f"{where}: the last candle has not closed at {now_ms}")
+    return step_ms, count
+
+
+def _plain_ms(value: Any, where: str, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise BinanceMarketError(f"{where}: {field} is {type(value).__name__}, not whole milliseconds")
+    return value
+
+
+def _plain_number(value: Any, where: str, field: str) -> float:
+    """A JSON number or plain decimal string; never a boolean, null, container or non-finite value."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise BinanceMarketError(f"{where}: {field} is {type(value).__name__}, not a number")
+    if isinstance(value, str) and not _DECIMAL.fullmatch(value):
+        raise BinanceMarketError(f"{where}: {field} is not a plain decimal")
+    try:
+        number = float(value)
+    except OverflowError:
+        number = math.inf
+    if not math.isfinite(number):
+        raise BinanceMarketError(f"{where}: {field} is not finite")
+    return number
+
+
+def _candle_problem(o: float, h: float, l: float, c: float, volumes: Iterable[float]) -> Optional[str]:
+    if min(o, h, l, c) <= 0:
+        return "a price is not above zero"
+    if any(v < 0 for v in volumes):
+        return "a volume is negative"
+    if h < max(o, l, c):
+        return "high is below open, low or close"
+    if l > min(o, c):
+        return "low is above open or close"
+    return None
 
 
 def _decimals(step: Any) -> int:
@@ -54,6 +107,7 @@ def _market_row(row: Dict[str, Any]):
 class BinanceMarketClient:
     has_credentials = False
     venue = "binance"
+    range_max_bars = MAX_KLINES     # candle times one get_klines_range request may cover
 
     def __init__(self, session: Optional[requests.Session] = None):
         self.session = session or requests.Session()
@@ -140,16 +194,75 @@ class BinanceMarketClient:
                    now_ms: Optional[int] = None) -> pd.DataFrame:
         if interval not in INTERVALS:
             raise ValueError(f"unsupported Binance interval {interval}; use one of {list(INTERVALS)}")
+        # One clock for the whole request. drop_unclosed=False may include the forming bar (attrs["completed_only"] is False);
+        # a candle that opens after the clock is refused either way.
+        context = f"core.binance_market_client.get_klines: binance {market} {interval}"
+        now_ms = candle_clock(now_ms, context)
         limit = int(max(1, min(MAX_KLINES, limit)))
-        now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
         rows = self._get("/klines", {"symbol": market, "interval": interval, "limit": min(MAX_KLINES, limit + 1)})
         if not isinstance(rows, list):
-            raise BinanceMarketError(f"Binance candles for {market} have an unexpected shape")
+            raise BinanceMarketError(f"{context}: Binance candles for {market} have an unexpected shape: expected a list, got "
+                                     f"{describe_kind(rows)}")
+        for i, r in enumerate(rows):
+            if not isinstance(r, list) or len(r) < 8:
+                raise BinanceMarketError(f"{context} row {i}: Binance candles for {market} are malformed: expected a list of at "
+                                         f"least 8 values, got {describe_kind(r)}")
         try:
-            frame = klines_to_frame([{"created_at": int(r[0]), "open": r[1], "high": r[2], "low": r[3], "close": r[4],
-                                      "volume": r[5], "value": r[7]} for r in rows])
-        except (IndexError, TypeError, ValueError) as exc:
-            raise BinanceMarketError(f"Binance candles for {market} are malformed") from exc
+            frame = klines_to_frame([{"created_at": r[0], "open": r[1], "high": r[2], "low": r[3], "close": r[4],
+                                      "volume": r[5], "value": r[7]} for r in rows], context=context)
+        except CandleDataError as exc:
+            raise BinanceMarketError(f"{exc} (Binance candles for {market} are malformed)") from exc
+        try:
+            refuse_future_candles(frame, now_ms, context)
+        except CandleDataError as exc:
+            raise BinanceMarketError(str(exc)) from exc
         if drop_unclosed and not frame.empty:
             frame = frame[frame["created_at"] + INTERVAL_SECONDS[interval] * 1000 <= now_ms].reset_index(drop=True)
-        return frame.tail(limit).reset_index(drop=True)
+        frame = frame.tail(limit).reset_index(drop=True)
+        frame.attrs["completed_only"] = bool(drop_unclosed)
+        return frame
+
+    def get_klines_range(self, market: str, interval: str, start_ms: int, end_ms: int,
+                         now_ms: Optional[int] = None) -> pd.DataFrame:
+        """Completed candles opening from ``start_ms`` to ``end_ms`` inclusive, in one request of at most MAX_KLINES.
+
+        Binance range semantics relied on: startTime and endTime bound the open time inclusively, rows come oldest
+        first, and each row's close time is its open time plus the interval less 1 ms. A row that breaks any of these,
+        a malformed or unfinished candle, more rows than candle times or an unexpected shape refuses the whole response.
+        Fewer rows than candle times is a valid answer: the absent candles stay absent (``attrs["range_complete"]``)."""
+        if interval not in INTERVALS:
+            raise ValueError(f"unsupported Binance interval {interval}; use one of {list(INTERVALS)}")
+        now_ms = candle_clock(now_ms, f"core.binance_market_client.get_klines_range: {market} {interval}")   # checked like every other clock (14 Dec review)
+        where = f"Binance range candles {market} {interval} {start_ms}..{end_ms}"
+        step_ms, count = _range_request(interval, start_ms, end_ms, now_ms, where)
+        rows = self._get("/klines", {"symbol": market, "interval": interval, "startTime": start_ms, "endTime": end_ms,
+                                     "limit": count})
+        if not isinstance(rows, list):
+            raise BinanceMarketError(f"{where}: unexpected shape ({type(rows).__name__})")
+        if len(rows) > count:
+            raise BinanceMarketError(f"{where}: {len(rows)} rows for {count} candle times")
+        candles: List[Dict[str, Any]] = []
+        for i, row in enumerate(rows):
+            at = f"{where} row {i}"
+            if not isinstance(row, list) or len(row) != 12:
+                raise BinanceMarketError(f"{at}: not a 12-field kline ({type(row).__name__})")
+            opened, closed = _plain_ms(row[0], at, "open time"), _plain_ms(row[6], at, "close time")
+            at = f"{at} (open {opened})"
+            if not start_ms <= opened <= end_ms or opened % step_ms:
+                raise BinanceMarketError(f"{at}: outside the requested range or off the {interval} grid")
+            if candles and opened <= candles[-1]["created_at"]:
+                raise BinanceMarketError(f"{at}: not after the previous row")
+            if closed != opened + step_ms - 1:
+                raise BinanceMarketError(f"{at}: close time {closed} is not the open time plus {interval} less 1 ms")
+            if opened + step_ms > now_ms:
+                raise BinanceMarketError(f"{at}: the candle has not closed at {now_ms}")
+            o, h, l, c, v, q = (_plain_number(row[k], at, name) for k, name in
+                                ((1, "open"), (2, "high"), (3, "low"), (4, "close"), (5, "volume"), (7, "quote volume")))
+            problem = _candle_problem(o, h, l, c, (v, q))
+            if problem:
+                raise BinanceMarketError(f"{at}: {problem}")
+            candles.append({"created_at": opened, "open": o, "high": h, "low": l, "close": c, "volume": v, "value": q})
+        frame = klines_to_frame(candles)
+        frame.attrs.update(venue=self.venue, market=market, interval=interval, range_start_ms=start_ms,
+                           range_end_ms=end_ms, range_complete=len(frame) == count)
+        return frame

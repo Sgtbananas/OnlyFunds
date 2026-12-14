@@ -8,9 +8,11 @@ is what stops a replaced model file from running code, even when its fingerprint
 from __future__ import annotations
 
 import hashlib
+import io
 import logging
 import os
 import pickle
+from typing import Any, NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -108,8 +110,75 @@ def record(path: str) -> str:
     return value
 
 
+class Snapshot(NamedTuple):
+    """The outcome of ``load_snapshot``. ``status`` is "missing" (no model file: nothing was read or loaded) or "loaded".
+    For "loaded", ``model`` is the object deserialized from exactly the ``size`` bytes whose SHA-256 is ``sha256``."""
+    path: str
+    status: str
+    sha256: Optional[str]
+    size: Optional[int]
+    model: Any
+
+
+def _read_once(path: str) -> Optional[bytes]:
+    """The file's bytes from a single open, or None only when the file does not exist at that moment."""
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ModelRefused(f"load_snapshot: {path}: the model file could not be read ({type(exc).__name__}: {exc})") from exc
+
+
+def _recorded_digest(path: str) -> str:
+    where = digest_path(path)
+    try:
+        with open(where, encoding="ascii") as f:
+            expected = f.read().strip()
+    except (OSError, ValueError) as exc:
+        raise ModelRefused(f"load_snapshot: {path}: it has no readable fingerprint file {where} "
+                           f"({type(exc).__name__}: {exc})") from exc
+    if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
+        raise ModelRefused(f"load_snapshot: {path}: the fingerprint file {where} is malformed "
+                           f"(expected 64 lowercase hex characters, found {len(expected)} characters)")
+    return expected
+
+
+def _restricted_load(data: bytes, path: str, allowed):
+    """Deserialize ``data`` (never the path) with the restricted reader. Object arrays use the restricted unpickler."""
+    from joblib.numpy_pickle_utils import _read_fileobject
+    with _read_fileobject(io.BytesIO(data), path, None) as stream:
+        return _restricted(allowed)(path, stream, mmap_mode=None).load()
+
+
+def load_snapshot(path: str, allowed=ML_FILTER_CLASSES) -> Snapshot:
+    """Read the model file once, check those bytes against the recorded fingerprint, and deserialize only those bytes
+    with the restricted reader. The returned object is the one checked; the path is never reopened for loading.
+
+    A missing file returns ``Snapshot(status="missing")``: it authorizes nothing. Every refusal raises ``ModelRefused``
+    naming this function, the path and the exact condition (unreadable file, missing or malformed fingerprint,
+    fingerprint mismatch, or content the restricted reader refuses)."""
+    data = _read_once(path)
+    if data is None:
+        return Snapshot(path, "missing", None, None, None)
+    expected = _recorded_digest(path)
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected:
+        raise ModelRefused(f"load_snapshot: {path}: fingerprint mismatch (file bytes {actual}, recorded {expected})")
+    try:
+        model = _restricted_load(data, path, allowed)
+    except Exception as exc:                # a hostile or damaged file can raise anything: it is refused, by name
+        raise ModelRefused(f"load_snapshot: {path}: the restricted reader refused the fingerprinted bytes "
+                           f"({type(exc).__name__}: {exc})") from exc
+    return Snapshot(path, "loaded", actual, len(data), model)
+
+
 def verified(path: str, allowed=ML_FILTER_CLASSES) -> bool:
-    """True if there is no model to load, or it matches its fingerprint and contains only permitted classes."""
+    """True if there is no model to load, or it matches its fingerprint and contains only permitted classes.
+
+    Advisory only: it reads the path again for each check, so it cannot protect a separate later load. Load models with
+    ``load_snapshot`` (``core.ml_filter.load_bundle`` does). Kept unchanged for its remaining script callers."""
     if not os.path.exists(path):
         return True
     try:

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import logging
 import os
 import sys
 
@@ -81,8 +82,9 @@ def main(argv=None) -> int:
         live = LiveMarket(a.symbols, a.interval, history=settings.lookback + 50, use_websocket=a.websocket)
         try:
             live.client.sync_time()
-        except Exception:
-            pass
+        except Exception as exc:                  # not fatal: the client retries, and refuses candles until its clock is verified
+            logging.getLogger("of2.session").warning("run_forward_session.make_engine: first exchange clock synchronization failed "
+                                                     "(%s): %s", type(exc).__name__, live.client.clock_status())
         return ForwardPaperEngine(a.symbols, settings, dep, live)
 
     session = ForwardSession(dep, a.symbols, a.interval, a.every, make_engine, settings_dict(settings))

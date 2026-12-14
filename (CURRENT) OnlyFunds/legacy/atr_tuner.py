@@ -81,10 +81,22 @@ def train_atr_tuner(
 
 
 def load_atr_tuner(model_path: str = MODEL_PATH) -> RandomForestRegressor | None:
-    """Load a previously trained ATR‐tuner model, or None if missing."""
-    if os.path.exists(model_path) and model_integrity.verified(model_path, model_integrity.ATR_TUNER_CLASSES):
-        return joblib.load(model_path)
-    return None
+    """Load a previously trained ATR‐tuner model, or None if there is no model file.
+
+    One read of the file, fingerprint-checked and deserialized from those bytes with the ATR allowlist
+    (``core.model_integrity.load_snapshot``); the checked object itself is returned and the path is never reopened.
+    A file that is unreadable, unfingerprinted, mismatched, refused by the restricted reader, or holds an object without a
+    callable ``predict`` raises ``ModelRefused`` naming this function: it is never treated as "no model"."""
+    try:
+        snap = model_integrity.load_snapshot(model_path, model_integrity.ATR_TUNER_CLASSES)
+    except model_integrity.ModelRefused as exc:
+        raise model_integrity.ModelRefused(f"legacy.atr_tuner.load_atr_tuner: {exc}") from exc
+    if snap.status == "missing":
+        return None
+    if not callable(getattr(snap.model, "predict", None)):
+        raise model_integrity.ModelRefused(f"legacy.atr_tuner.load_atr_tuner: {model_path}: malformed model: loaded "
+                                           f"{type(snap.model).__name__} has no callable predict")
+    return snap.model
 
 
 def predict_atr_multipliers(

@@ -33,6 +33,7 @@ import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.metrics import roc_auc_score
 
+from core import model_integrity
 from core.core_signals import component_signals, generate_signals
 from core.positions import ExitRules
 
@@ -293,15 +294,31 @@ def save_bundle(bundle: Dict, path: str = MODEL_PATH) -> None:
 
 
 def load_bundle(path: str = MODEL_PATH) -> Optional[Dict]:
-    if not os.path.exists(path):
+    """The only way the app loads the ML filter. One read of the file, fingerprint-checked and deserialized from those
+    bytes by the restricted reader (``core.model_integrity.load_snapshot``); the path is never reopened for loading.
+
+    Returns None when there is no model file, or when the checked bundle's dict ``report`` has a version other than
+    MODEL_VERSION (warned, naming the version found).
+    Raises ``core.model_integrity.ModelRefused`` when the file is unreadable, has no matching fingerprint, holds
+    content the restricted reader refuses, or the checked object is malformed (its root is not a dict, or its
+    ``report`` is missing or not a dict): a refusal is never reported as "no model" or as a version mismatch."""
+    snap = model_integrity.load_snapshot(path, model_integrity.ML_FILTER_CLASSES)
+    if snap.status == "missing":
         return None
-    try:
-        bundle = joblib.load(path)
-    except Exception as exc:
-        logger.error("could not load ML filter %s: %s", path, exc)
-        return None
-    if not isinstance(bundle, dict) or bundle.get("report", {}).get("version") != MODEL_VERSION:
-        logger.warning("ignoring ML filter at %s: incompatible version", path)
+    bundle = snap.model
+    if not isinstance(bundle, dict):
+        raise model_integrity.ModelRefused(f"core.ml_filter.load_bundle: {path}: malformed bundle: root is "
+                                           f"{type(bundle).__name__}, expected dict")
+    if "report" not in bundle:
+        raise model_integrity.ModelRefused(f"core.ml_filter.load_bundle: {path}: malformed bundle: 'report' key "
+                                           f"is missing, expected a dict report")
+    report = bundle["report"]
+    if not isinstance(report, dict):
+        raise model_integrity.ModelRefused(f"core.ml_filter.load_bundle: {path}: malformed bundle: 'report' is "
+                                           f"{type(report).__name__}, expected dict")
+    version = report.get("version", "<absent>")
+    if type(version) is not int or version != MODEL_VERSION:    # bool, float, text or array: a different version
+        logger.warning("ignoring ML filter at %s: incompatible version %r (expected %r)", path, version, MODEL_VERSION)
         return None
     return bundle
 

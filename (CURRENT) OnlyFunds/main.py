@@ -55,9 +55,9 @@ ML_MODEL_PATH = os.path.join(STATE_DIR, "ml_filter.pkl")
 
 
 def load_model(path: str):
-    """A saved model is loaded only if it passes the integrity check. A refusal is an error, never "no model"."""
-    if not model_integrity.verified(path):
-        raise model_integrity.ModelRefused("it failed its integrity check (changed file or unpermitted content)")
+    """A saved model is loaded only through ``load_bundle``'s single fingerprint-checked snapshot. A refusal raises
+    ``model_integrity.ModelRefused`` (an error, never "no model"); None means no model file or an incompatible one.
+    Other errors (for example running out of memory reading the file) also propagate; callers show them as failures."""
     return load_bundle(path)
 
 
@@ -168,6 +168,76 @@ def live_price(pair: str) -> float:
 def show_error(context: str, exc: Exception) -> None:
     log.exception(context)
     st.error(f"{context}: {type(exc).__name__}: {exc}")
+
+
+# Why missing closed candles stay missing, by core.core_data recovery status; any other status gives no reason.
+HISTORY_GAP_REASONS = {
+    "partial": "the exchange has not supplied them",
+    "failed": "the exchange request failed and will be retried later",
+    "paused": "requests are paused after an exchange problem and will resume later",
+    "unsupported": "this exchange cannot supply older candles",
+    "outside_horizon": "they are too old to request from the exchange",
+    "skipped": "a consistency check failed, so they were not requested",
+}
+
+
+def _whole(x) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool) and x >= 0
+
+
+def _history_problem(history, loaded: int) -> str:
+    """Why df.attrs["history"] cannot be trusted for the loaded candles; "" when it can."""
+    if not isinstance(history, dict):
+        return f"history is {type(history).__name__}, not a mapping"
+    complete, missing, gaps, rows = (history.get(k) for k in ("complete", "missing_bars", "gaps", "rows"))
+    if not isinstance(complete, bool) or not _whole(missing) or not isinstance(gaps, list):
+        return f"complete={complete!r:.40} missing_bars={missing!r:.40} gaps={type(gaps).__name__}"
+    if complete != (missing == 0) or complete != (not gaps):
+        return f"complete={complete} disagrees with missing_bars={missing} and {len(gaps)} listed gap(s)"
+    keys = ("exchange_latest", "exchange_recovered", "saved")
+    if not isinstance(rows, dict) or not all(_whole(rows.get(k)) for k in keys):
+        return f"rows={rows!r:.120}"
+    if sum(rows[k] for k in keys) != loaded:
+        return f"rows count {sum(rows[k] for k in keys)} candles but {loaded} were loaded"
+    return ""
+
+
+def market_data_notes(df: pd.DataFrame, source: str, context: str) -> list:
+    """What the Market tab says about the loaded candles, as (Streamlit call, text) pairs.
+
+    Details come from df.attrs["history"] (core.core_data.fetch_klines). Without it, as for saved candles after a
+    failed exchange read, only the saved-candle warning is shown, as before. Counts cover the loaded candles only."""
+    notes, history = [], df.attrs.get("history")
+    unknown = isinstance(history, dict) and "complete" in history and history["complete"] is None
+    problem = "" if "history" not in df.attrs or unknown else _history_problem(history, len(df))
+    verified = "history" in df.attrs and not unknown and not problem
+    if source != "exchange":
+        bars = f"{len(df)} bars, last {df['timestamp'].iloc[-1] if 'timestamp' in df else '?'}"
+        notes.append(("warning", f"The exchange is behind the saved candles; the newest shown are saved copies "
+                                 f"({bars})." if verified
+                      else f"Exchange data unavailable — showing saved candles ({bars})."))
+    if "history" not in df.attrs:
+        return notes
+    if not verified:
+        why = problem or f"{history.get('reason') or 'no reason given'}"[:200]
+        log.warning("main.market_data_notes: %s: missing candles not checked: %s", context, why)
+        return notes + [("warning", "Could not check this chart for missing candles.")]
+    filled, missing = history["rows"]["exchange_recovered"], history["missing_bars"]
+    if filled:
+        notes.append(("info", f"Filled {filled} missing closed candle{'s' if filled != 1 else ''} in this chart from "
+                              f"the exchange."))
+    if not missing:
+        return notes + [("caption", f"No gaps among the {len(df)} loaded candles.")]
+    recovery = history.get("recovery")
+    status = recovery.get("status") if isinstance(recovery, dict) else None
+    why = HISTORY_GAP_REASONS.get(status) if isinstance(status, str) else None
+    if why is None:
+        shown = repr(status)[:60] if isinstance(recovery, dict) else f"unreadable ({type(recovery).__name__})"
+        log.warning("main.market_data_notes: %s: %s candle(s) missing; recovery status %s gives no reason", context,
+                    missing, shown)
+    verb = f"{'is' if missing == 1 else 'are'} {'still ' if filled else ''}missing"
+    return notes + [("warning", f"This chart has gaps: {missing} closed candle{'s' if missing != 1 else ''} {verb}"
+                                f"{'; ' + why if why else ''}.")]
 
 
 def fmt_metrics(m: dict) -> pd.DataFrame:
@@ -299,9 +369,8 @@ with tab_market:
         if err:
             st.error(f"No market data for {mpair}: {err}")
         else:
-            if source != "exchange":
-                st.warning(f"Exchange data unavailable — showing saved candles ({len(df)} bars, last "
-                           f"{df['timestamp'].iloc[-1] if 'timestamp' in df else '?'}).")
+            for kind, text in market_data_notes(df, source, f"{mpair} {interval}"):
+                getattr(st, kind)(text)
             try:
                 sig = generate_signals(df, strategy=strategy, threshold=threshold,
                                        params=bt_cfg.signal_params, indicator_params=bt_cfg.indicator_params)
@@ -427,7 +496,7 @@ def make_trader(mode: str) -> PaperTrader:
     settings.risk.min_notional = minimum
     settings.mode = mode
     want_ml = bool(paper_settings.use_ml or st.session_state.get("use_ml"))
-    ml = resolve_ml_bundle(mode, want_ml, lambda: load_bundle(ML_MODEL_PATH) if model_integrity.verified(ML_MODEL_PATH) else None)   # same rule as run_paper.py
+    ml = resolve_ml_bundle(mode, want_ml, lambda: load_bundle(ML_MODEL_PATH))   # checked snapshot; same rule as run_paper.py
     if want_ml and ml.status != "validated":
         log.warning("ML gate (%s account): %s", mode, ml.reason)
     settings.use_ml = ml.use_ml

@@ -8,8 +8,9 @@ Each ``step()``:
 1. Manages every open position first, whether or not its pair is still in the
    selected list: replays every new completed bar that opened after the entry
    through the stop / trailing / take-profit rules, then checks the latest
-   price, then the signal exit. If candles are unavailable the stop and
-   take-profit are still checked against a live price.
+   price, then the signal exit. If candles are unavailable, or any of them is
+   unfinished, in the future or has unusable times, the stop and take-profit
+   are still checked against a live price.
 2. Flags any open position that has no fresh price this step (UNPRICED). While
    one exists, no new entries are taken anywhere, and the drawdown check values
    that position at no more than its stop.
@@ -29,6 +30,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -38,10 +40,9 @@ from typing import Any, Callable, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-from core.coinex_client import INTERVAL_SECONDS
+from core.coinex_client import INTERVAL_SECONDS, candle_interval_ms  # noqa: F401 (core.safety_halt imports INTERVAL_SECONDS from here)
 from core.core_signals import generate_signals
 from core.data_quality import missing_candles
-from core.indicators import validate_ohlcv
 from core.meta_learner import StrategyRotation
 from core.positions import ExitRules, Position, close_trade_record, check_exit, planned_risk
 from core.risk_manager import RiskLimits, RiskManager
@@ -275,6 +276,8 @@ def valid_price(x: Any) -> bool:
 
 
 PRICE_COLUMNS = ("Open", "High", "Low", "Close")
+STALE_CANDLE = "latest candle is stale"
+_ISO_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,9})?)?(Z|[+-][0-9]{2}:?[0-9]{2})")
 
 
 def _atomic_write_json(path: str, data: Any) -> None:
@@ -527,14 +530,39 @@ class PaperTrader:
         return float(px) if valid_price(px) else float(pos.entry_price)
 
     def price_age_seconds(self, pair: str) -> Optional[float]:
-        """Seconds since the last fresh price was observed in the market (None if there never was one).
+        """Seconds since the last fresh price was observed in the market, or None when that is unknown.
 
         For a live ticker or quote that is the time it was fetched; for a candle close it is the candle's
-        close time, so an old candle can never look new."""
-        t = self.ledger.get("price_info", {}).get(pair, {}).get("time")
-        if not t:
+        close time, so an old candle can never look new. None has two meanings: no price was ever recorded
+        for the pair (normal, not logged), or a price was recorded but its time (malformed, without a time
+        zone, or after the clock) or the clock itself cannot be used (logged as an error). The record is kept
+        as it is: never corrected, and never reported as 0 seconds old."""
+        info = self.ledger.get("price_info", {})
+        if isinstance(info, dict) and pair not in info:
             return None
-        return max(0.0, (self.now_fn() - pd.Timestamp(t).to_pydatetime()).total_seconds())
+        entry = info[pair] if isinstance(info, dict) else info
+        stamp = source = now = None
+        try:
+            if isinstance(info, dict) and isinstance(entry, dict):
+                stamp, source = entry.get("time"), entry.get("source")
+            now = self.now_fn()
+            if not isinstance(info, dict) or not isinstance(entry, dict):
+                raise ValueError(f"the price record is not a table ({repr(entry)[:60]})")
+            if not isinstance(now, datetime) or now is pd.NaT or now.utcoffset() is None:
+                raise ValueError("the trader clock is not a time with a time zone")
+            if isinstance(stamp, str):
+                if not _ISO_TIME.fullmatch(stamp):
+                    raise ValueError("the price time is not an ISO time with a time zone")
+            elif not isinstance(stamp, datetime) or stamp is pd.NaT or stamp.utcoffset() is None:
+                raise ValueError("the price time is missing or is not a time with a time zone")
+            seen, clock = pd.Timestamp(stamp), pd.Timestamp(now)
+            if seen > clock:
+                raise ValueError(f"the price time is {(seen - clock).total_seconds()} s after the clock")
+            return float((clock - seen).total_seconds())
+        except Exception as exc:   # reported as unknown: one bad record must not stop the other pairs' reporting
+            logger.error("core.paper_trader.price_age_seconds %s: price age unknown (%s: %s); source %s, recorded time %s, "
+                         "clock %s", pair, type(exc).__name__, exc, repr(source)[:60], repr(stamp)[:60], repr(now)[:80])
+            return None
 
     def _mark(self, pair: str, price: float, source: str, observed_at: Optional[str] = None) -> None:
         """Record a fresh price (live quote, ticker, or a candle close that is not stale).
@@ -544,12 +572,16 @@ class PaperTrader:
         if not valid_price(price):
             raise ValueError(f"refusing to record invalid price {price!r} for {pair}")
         self.ledger["last_prices"][pair] = float(price)
-        self.ledger.setdefault("price_info", {})[pair] = {"time": observed_at or self._step_time,
-                                                          "source": source, "recorded": self._step_time}
+        info = self.ledger.setdefault("price_info", {})
+        if isinstance(info, dict):
+            info[pair] = {"time": observed_at or self._step_time, "source": source, "recorded": self._step_time}
+        else:   # kept as evidence; a damaged record must not stop a fresh price from closing a position
+            logger.error("core.paper_trader._mark %s: price_info is not a table (%s); %s price %r used, its time is not "
+                         "recorded", pair, repr(info)[:60], source, price)
         self._fresh.add(pair)
 
     def _candle_close_time(self, last_open_ms: int) -> str:
-        step_ms = INTERVAL_SECONDS.get(self.settings.interval, 300) * 1000
+        step_ms = self._step_ms(self.settings.interval)
         return pd.Timestamp(last_open_ms + step_ms, unit="ms", tz="UTC").isoformat()
 
     def open_exposure(self) -> float:
@@ -767,10 +799,12 @@ class PaperTrader:
         for pair in [p for p in unpriced if p not in open_now]:
             unpriced.pop(pair)   # closed this step
         for pair in sorted(open_now):
-            info = self.ledger.get("price_info", {}).get(pair, {})
+            info = self.ledger.get("price_info", {})
+            entry = info.get(pair) if isinstance(info, dict) else None
             if pair in self._fresh:
                 if unpriced.pop(pair, None) is not None:
-                    out.append(self._decide(pair, "PRICED", f"fresh price restored ({info.get('source')}); "
+                    source = entry.get("source") if isinstance(entry, dict) else None
+                    out.append(self._decide(pair, "PRICED", f"fresh price restored ({source}); "
                                                             "position marked to market again"))
                 continue
             reason = self._price_problem.get(pair, "no fresh price this step")
@@ -783,6 +817,9 @@ class PaperTrader:
             else:
                 logger.warning("paper %s: still no fresh price (%s)", pair, reason)
             unpriced[pair] = {"since": unpriced.get(pair, {}).get("since", self._step_time), "reason": reason}
+        if not isinstance(self.ledger.get("price_info", {}), dict):   # exits still run; nothing new is opened on it
+            block = "the ledger's price_info is not a table, so price ages are unknown"
+            self._entry_block = f"{self._entry_block}; {block}" if self._entry_block else block
         if unpriced:
             block = "open position(s) without a fresh price: " + ", ".join(sorted(unpriced))
             self._entry_block = f"{self._entry_block}; {block}" if self._entry_block else block
@@ -852,21 +889,21 @@ class PaperTrader:
             if pos is None:
                 raise
             return self._manage_without_candles(pos, f"candles unavailable ({type(exc).__name__}: {exc})")
-        if not validate_ohlcv(df) or len(df) < 60:
+        if df is None or (isinstance(df, pd.DataFrame) and len(df) < 60):
             err = f"insufficient data ({0 if df is None else len(df)} bars)"
             if pos is not None:
                 return self._manage_without_candles(pos, err)
             return [self._decide(pair, "DATA_ERROR", err)]
-        bad = int((~np.isfinite(df[list(PRICE_COLUMNS)].to_numpy(dtype=float))).any(axis=1).sum())
-        if bad:   # NaN / inf candle prices would poison indicators, bar replay and the candle-close fallback
-            err = f"{bad} candle(s) with non-finite prices"
+        err = self._ohlcv_problem(df, pair) or self._candle_problem(df, pair)
+        if err:   # before signals, marks, bar replay and last_bar: an untrusted candle must reach none of them
+            logger.error("paper %s: candles refused (%s)", pair, err)
             if pos is not None:
                 return self._manage_without_candles(pos, err)
             return [self._decide(pair, "DATA_ERROR", err)]
         sig = generate_signals(df, strategy=s.strategy, threshold=s.threshold, params=s.signal_params,
                                indicator_params=s.indicator_params)
         last = sig.iloc[-1]
-        last_ms = int(df["created_at"].iloc[-1]) if "created_at" in df.columns else len(df)
+        last_ms = int(df["created_at"].iloc[-1])
         prev_ms = self.ledger["last_bar"].get(pair)
         new_bar = prev_ms is None or last_ms > prev_ms
         ref, bid, ask, source, quote_problem = self._live_quote(pair)
@@ -875,10 +912,11 @@ class PaperTrader:
             # No live price: the latest completed close stands in only if that candle is not stale. Its
             # observation time is the candle's close, not the time we processed it.
             ref = float(df["Close"].iloc[-1])
-            if "created_at" in df.columns and not self._is_stale(last_ms, s.interval):
+            stale = self._stale_reason(last_ms, s.interval)
+            if not stale:
                 source, observed_at = "candle", self._candle_close_time(last_ms)
             else:
-                self._price_problem[pair] = "; ".join(x for x in (quote_problem, "latest candle is stale") if x)
+                self._price_problem[pair] = "; ".join(x for x in (quote_problem, stale) if x)
         fresh = source is not None
         if fresh:
             self._mark(pair, ref, source, observed_at)
@@ -893,11 +931,10 @@ class PaperTrader:
                 self.ledger["last_bar"][pair] = last_ms
                 return decisions
             entry_ms = int(pd.Timestamp(pos.entry_time).value // 10**6)
-            step_ms = INTERVAL_SECONDS.get(s.interval, 300) * 1000
+            step_ms = self._step_ms(s.interval)
             # Every completed bar not yet processed that was open at or after the entry. An entry near the bar's open
             # is exposed to that whole bar. After a late entry, only the fill and the close are known to follow it.
-            new_bars = df[(df["created_at"] > (prev_ms or 0)) & (df["created_at"] + step_ms > entry_ms)] \
-                if "created_at" in df.columns else df.tail(0)
+            new_bars = df[(df["created_at"] > (prev_ms or 0)) & (df["created_at"] + step_ms > entry_ms)]
             for _, bar in new_bars.iterrows():
                 if bar["created_at"] < entry_ms and entry_ms - bar["created_at"] > ENTRY_BAR_FULL_RANGE * step_ms:
                     bar_open, bar_high, bar_low = (pos.entry_price, max(pos.entry_price, bar["Close"]),
@@ -943,9 +980,9 @@ class PaperTrader:
             self._shadow_missed(pair, held, "entry quote recovery superseded by a newer candle")
             held = None
         self.ledger["last_bar"][pair] = last_ms
-        step_ms = INTERVAL_SECONDS.get(s.interval, 300) * 1000
+        step_ms = self._step_ms(s.interval)
         age_ms = int(self.now_fn().timestamp() * 1000) - (last_ms + step_ms)
-        retry_window_open = "created_at" in df.columns and 0 <= age_ms < step_ms
+        retry_window_open = 0 <= age_ms < step_ms
         pending.pop(pair, None)
         meta = dict(signal=float(last["signal"]), confidence=float(last["confidence"]),
                     regime=str(last["regime"]), strategy=str(last["strategy"]), price=ref,
@@ -969,9 +1006,10 @@ class PaperTrader:
             out = self._decide(pair, "DATA_STALE", "entry quote recovery expired", **meta)
             self._shadow_missed(pair, held or missed_rec(""), "entry quote recovery expired")
             return [out]
-        if self._is_stale(last_ms, s.interval):
-            return reject("DATA_STALE", f"latest candle too old (source: {df.attrs.get('source', 'unknown')}); "
-                                        "no new entries")
+        stale = self._stale_reason(last_ms, s.interval)
+        if stale:
+            why = "latest candle too old" if stale == STALE_CANDLE else stale
+            return reject("DATA_STALE", f"{why} (source: {df.attrs.get('source', 'unknown')}); no new entries")
         gaps = missing_candles(df, s.interval, last_n=s.gap_check_bars)
         if gaps:
             return reject("DATA_GAP", f"{gaps} missing candle(s) in the last {s.gap_check_bars} bars; "
@@ -1030,11 +1068,152 @@ class PaperTrader:
                               "interval": s.interval, "ref_buy": ref_buy})
         return [out]
 
-    def _is_stale(self, last_open_ms: int, interval: str) -> bool:
-        """True if the newest completed candle is more than two intervals behind the clock."""
-        step_ms = INTERVAL_SECONDS.get(interval, 300) * 1000
+    @staticmethod
+    def _step_ms(interval: str) -> int:
+        return candle_interval_ms(interval, "core.paper_trader.PaperTrader")
+
+    def _ohlcv_problem(self, df: Any, pair: str) -> str:
+        """Why the prices (or volumes, if given) in this candle table cannot be trusted, or "".
+
+        Every row of every column the trader uses is checked. Nothing is converted, dropped or repaired. Volume is
+        optional, as for the callers; when present its newest value caps the order size, so it must be a real one."""
+        where = f"candles for {pair} {self.settings.interval}"
+        if not isinstance(df, pd.DataFrame):
+            return f"{where}: expected a candle table, got {type(df).__name__}"
+        where += f" (source: {df.attrs.get('source', 'unknown')})"
+        times = df["created_at"] if "created_at" in df.columns else None
+
+        def rows(bad: np.ndarray, what: Callable[[int], str]) -> str:
+            i = int(bad.argmax())
+            stamp = str(times.iloc[i])[:60] if isinstance(times, pd.Series) else "unknown"
+            return f"{where} row {i} (timestamp {stamp}): {what(i)}; {int(bad.sum())} of {len(bad)} candle(s)"
+
+        numbers: Dict[str, np.ndarray] = {}
+        for name in PRICE_COLUMNS + ("Volume",):
+            if name not in df.columns:
+                if name == "Volume":
+                    continue
+                return f"{where}: {name} is missing"
+            col = df[name]
+            if isinstance(col, pd.DataFrame):   # a repeated or nested column label: no single value per candle
+                return f"{where}: {name} is duplicated or nested ({col.shape[1]} columns), so its value is ambiguous"
+            kinds, values = pd.api.types, col.tolist()
+            missing = col.isna().to_numpy(dtype=bool)
+            if missing.any():
+                return rows(missing, lambda i: f"{name} {repr(values[i])[:60]} has no value (non-finite)")
+            numeric = kinds.is_numeric_dtype(col) and not kinds.is_bool_dtype(col) and not kinds.is_complex_dtype(col)
+            if not numeric:   # name a bad value if there is one; numbers kept as objects break the indicators too
+                wrong = np.array([not kinds.is_object_dtype(col) or isinstance(x, (bool, np.bool_))
+                                  or not isinstance(x, (int, float, np.integer, np.floating)) for x in values], dtype=bool)
+                if wrong.any():
+                    return rows(wrong, lambda i: f"{name} {repr(values[i])[:60]} is not a number ({col.dtype})")
+                return f"{where}: {name} is not a numeric column ({col.dtype})"
+            try:
+                v = numbers[name] = col.to_numpy(dtype=float)
+            except (OverflowError, TypeError, ValueError) as exc:
+                return f"{where}: {name} cannot be read as numbers ({type(exc).__name__}: {str(exc)[:60]})"
+            bad = ~np.isfinite(v)
+            if bad.any():
+                return rows(bad, lambda i: f"{name} {values[i]!r} is non-finite")
+            bad = v < 0 if name == "Volume" else v <= 0
+            if bad.any():
+                return rows(bad, lambda i: f"{name} {values[i]!r} is {'negative' if name == 'Volume' else 'not above zero'}")
+        o, h, lo, c = (numbers[n] for n in PRICE_COLUMNS)
+
+        def shown(i: int) -> str:
+            return f"Open {o[i]}, High {h[i]}, Low {lo[i]}, Close {c[i]}"
+
+        bad = h < np.maximum(np.maximum(o, c), lo)
+        if bad.any():
+            return rows(bad, lambda i: f"High is below Open, Low or Close ({shown(i)})")
+        bad = lo > np.minimum(o, c)
+        if bad.any():
+            return rows(bad, lambda i: f"Low is above Open or Close ({shown(i)})")
+        return ""
+
+    @staticmethod
+    def _time_column_problem(df: pd.DataFrame, name: str) -> str:
+        """Why time column ``name`` (present in ``df``) cannot be read value by value, or "" (dtype rules are the caller's)."""
+        col = df[name]
+        if isinstance(col, pd.DataFrame):      # a repeated or nested column label: no single time per candle
+            return f": {name} is duplicated or nested ({col.shape[1]} columns), so the candle time is ambiguous"
+        missing = col.isna().to_numpy(dtype=bool)
+        if missing.any():
+            return f" row {int(missing.argmax())}: {name} has no value"
+        if name == "created_at" and not pd.api.types.is_integer_dtype(col):
+            for i, x in enumerate(col.tolist()):
+                whole = isinstance(x, (int, np.integer)) or (isinstance(x, float) and x.is_integer())
+                if isinstance(x, bool) or not whole:
+                    return f" row {i}: {name} {repr(x)[:60]} is not whole milliseconds ({col.dtype})"
+            return f": {name} is not whole milliseconds stored as integers ({col.dtype})"
+        return ""
+
+    def _candle_problem(self, df: pd.DataFrame, pair: str) -> str:
+        """Why these candles' times cannot be trusted, or "". Prices are checked by ``_ohlcv_problem``."""
+        where = f"candles for {pair} {self.settings.interval} (source: {df.attrs.get('source', 'unknown')})"
+        try:
+            step_ms = self._step_ms(self.settings.interval)
+        except ValueError as exc:
+            return f"{where}: {exc}"
+        now = self.now_fn()
+        if not isinstance(now, datetime) or now.utcoffset() is None:
+            return f"{where}: the trader clock is not a time with a time zone"
+        now_ms = int(now.timestamp() * 1000)
+        if "created_at" not in df.columns:
+            return f"{where}: created_at is missing, so completion cannot be checked"
+        for name in ("created_at", "timestamp"):
+            if name in df.columns:
+                problem = self._time_column_problem(df, name)
+                if problem:
+                    return where + problem
+        opens = [int(x) for x in df["created_at"].tolist()]
+        for i, stamp in enumerate(opens):
+            at = f"{where} row {i} (timestamp {stamp})"
+            if stamp < 0:
+                return f"{at}: negative time"
+            if i and stamp <= opens[i - 1]:
+                return f"{at}: not after the previous row"
+            if stamp > now_ms:
+                return f"{at}: future candle, opens {stamp - now_ms} ms after the clock {now_ms}"
+            if stamp + step_ms > now_ms:
+                return f"{at}: incomplete candle, closes {stamp + step_ms - now_ms} ms after the clock {now_ms}"
+        if "timestamp" in df.columns:
+            if not isinstance(df["timestamp"].dtype, pd.DatetimeTZDtype):
+                return f"{where}: timestamp column is not UTC time ({df['timestamp'].dtype})"
+            wrong = (df["timestamp"] != pd.to_datetime(df["created_at"], unit="ms", utc=True)).to_numpy()
+            if wrong.any():
+                i = int(wrong.argmax())
+                return f"{where} row {i} (timestamp {opens[i]}): timestamp column does not match created_at"
+        prev_ms = self.ledger["last_bar"].get(pair)
+        if prev_ms is None and pair in self.ledger["last_bar"]:     # a saved null is not "never processed": it would replay every bar
+            return (f"{where}: the ledger's last processed candle is null, so new candles cannot be told from processed ones")
+        if prev_ms is not None and (isinstance(prev_ms, bool) or not isinstance(prev_ms, (int, np.integer)) or prev_ms < 0):
+            return (f"{where}: the ledger's last processed candle {repr(prev_ms)[:60]} is not a whole non-negative millisecond "
+                    "time, so new candles cannot be told from processed ones")
+        if prev_ms is not None and prev_ms > now_ms:
+            return (f"{where}: the ledger's last processed candle {prev_ms} is in the future of the clock {now_ms}, so new "
+                    "candles cannot be told from processed ones")
+        if prev_ms is not None and opens[-1] < prev_ms:
+            return (f"{where} row {len(opens) - 1} (timestamp {opens[-1]}): older than the last processed candle {prev_ms}; no "
+                    "bar replayed, no entry, last processed candle unchanged")
+        return ""
+
+    def _stale_reason(self, last_open_ms: int, interval: str) -> str:
+        """Why the newest candle cannot be used now, or "". Only a completed candle at most two intervals old is usable."""
+        step_ms = self._step_ms(interval)
         now_ms = int(self.now_fn().timestamp() * 1000)
-        return now_ms - (last_open_ms + step_ms) > 2 * step_ms
+        age_ms = now_ms - (last_open_ms + step_ms)
+        if age_ms < 0:
+            return (f"latest candle {last_open_ms} ({interval}) is not completed: it closes {-age_ms} ms after the clock "
+                    f"{now_ms}")
+        return STALE_CANDLE if age_ms > 2 * step_ms else ""
+
+    def _is_stale(self, last_open_ms: int, interval: str) -> bool:
+        """True unless the candle is completed and at most two intervals behind the clock."""
+        reason = self._stale_reason(last_open_ms, interval)
+        if reason and reason != STALE_CANDLE:
+            logger.error("paper: %s", reason)
+        return bool(reason)
 
     # ---------------------------------------------------- safety tooling
     def emergency_stop(self, reason: str = "manual emergency stop") -> List[Dict[str, Any]]:
