@@ -237,20 +237,9 @@ class BinancePublicClient:
             retry_due = self._sync_failed_at is None or mono - self._sync_failed_at >= SYNC_FAILURE_RETRY_S
             if retry_due and self._needs_sync():
                 try:
-                    self.sync_time()
-                except FeedError as exc:                        # also recorded by sync_time, reported by _note_clock below
-                    first_failure = self._sync_failed_at is None    # warn once per failure streak; the count and last
-                                                                    # error stay in stats and clock_status()
-                    # timed after the failure: a sync that slept (e.g. 429 Retry-After) still waits the full retry period
-                    self._sync_failed_at = time.monotonic()
-                    self.stats["time_sync_failures"] += 1
-                    # bounded text only: an HTTP error body (which can echo request details) never reaches the log
-                    self.last_time_sync_error = _clock_failure(exc)["detail"]
-                    self.clock_source = "stale-offset" if self._ever_synced else "local-fallback"
-                    if first_failure:
-                        logger.warning("BinancePublicClient.now_ms: exchange clock sync failed (%s); using %s offset %d ms; "
-                                       "next attempt in %ds", self.last_time_sync_error, self.clock_source,
-                                       self.time_offset_ms, SYNC_FAILURE_RETRY_S)
+                    self.sync_time(_caller="now_ms")
+                except FeedError:
+                    pass        # counted, throttled and logged by sync_time; reported by _note_clock below
         with self._clock_lock:
             local = utc_now_ms()
             now = local + self.time_offset_ms
@@ -279,7 +268,24 @@ class BinancePublicClient:
     def _ever_synced(self) -> bool:
         return self.clock_source in ("exchange-synced", "stale-offset")
 
-    def sync_time(self) -> int:
+    def _record_sync_failure(self, exc: Exception, caller: str) -> None:
+        """Count a failed synchronization, whether now_ms or a direct caller (run_forward_session) asked for it, and
+        start the retry wait. Warns once per failure streak; the count and last error stay in stats and clock_status()."""
+        first_failure = self._sync_failed_at is None
+        # timed after the failure: a sync that slept (e.g. 429 Retry-After) still waits the full retry period
+        self._sync_failed_at = time.monotonic()
+        self.stats["time_sync_failures"] += 1
+        # bounded text only: an HTTP error body (which can echo request details) never reaches the log
+        self.last_time_sync_error = _clock_failure(exc)["detail"]
+        self.clock_source = "stale-offset" if self._ever_synced else "local-fallback"
+        if first_failure:
+            logger.warning("BinancePublicClient.%s: exchange clock sync failed (%s); using %s offset %d ms; "
+                           "next attempt in %ds", caller, self.last_time_sync_error, self.clock_source,
+                           self.time_offset_ms, SYNC_FAILURE_RETRY_S)
+
+    def sync_time(self, *, _caller: str = "sync_time") -> int:
+        """Measure the exchange clock offset. A failure is recorded (count, last error, clock source, retry wait) and
+        re-raised, also when called directly."""
         with self._sync_lock:
             m0, t0 = time.monotonic(), utc_now_ms()
             try:
@@ -295,6 +301,7 @@ class BinancePublicClient:
                 with self._clock_lock:
                     before = self._clock_failed
                     self._clock_failed = dict(_clock_failure(exc), local_ms=t0, count=(before["count"] if before else 0) + 1)
+                self._record_sync_failure(exc, _caller)
                 raise
             elapsed = (m1 - m0) * 1000
             with self._clock_lock:

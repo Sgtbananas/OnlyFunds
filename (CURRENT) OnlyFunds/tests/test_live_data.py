@@ -334,3 +334,61 @@ def test_failed_sync_is_throttled_then_retried(monkeypatch):
     mono.t += L.SYNC_FAILURE_RETRY_S                   # window passed: one retry, which succeeds
     assert c.now_ms() == 3 * H
     assert len(c.session.calls) == 2 and c.clock_source == "exchange-synced" and c.last_time_sync_error is None
+
+
+# ------------------------------------------------------------------ clock sync hardening (owner request #4)
+@pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan"), "inf", "-Infinity", "nan", "1e400",
+                                 10 ** 400, 1e20, 0, -5, "0"])
+def test_non_finite_or_out_of_range_server_time_is_a_reported_sync_failure(monkeypatch, bad):
+    c = client([Resp({"serverTime": bad})])
+    with pytest.raises(L.FeedError, match="server_time_ms") as info:   # never OverflowError / ValueError
+        c.server_time_ms()
+    assert str(bad)[:20] in str(info.value)                             # the message names the value
+    c2, _ = _expired_client(monkeypatch, [Resp({"serverTime": bad})])
+    assert c2.now_ms() == 2 * H                                         # local fallback, not a crash
+    assert c2.stats["time_sync_failures"] == 1 and "server_time_ms" in c2.last_time_sync_error
+    assert c2.clock_source == "local-fallback" and c2.time_offset_ms == 0
+
+
+@pytest.mark.parametrize("good, expected", [(1_765_000_000_123, 1_765_000_000_123), ("1765000000123", 1_765_000_000_123),
+                                            (1_765_000_000_123.0, 1_765_000_000_123)])
+def test_valid_server_time_forms_still_accepted(good, expected):
+    assert client([Resp({"serverTime": good})]).server_time_ms() == expected
+
+
+def test_slow_failing_sync_is_throttled_from_when_it_ended(monkeypatch):
+    c, mono = _expired_client(monkeypatch, [L.requests.Timeout("t"), Resp({"serverTime": 3 * H})])
+
+    def slow_get(url, params=None, timeout=None, _orig=c.session.get):
+        mono.t += L.SYNC_FAILURE_RETRY_S + 30          # the request hangs longer than the retry window
+        return _orig(url, params=params, timeout=timeout)
+
+    c.session.get = slow_get
+    c.now_ms()
+    assert c.stats["time_sync_failures"] == 1 and c._sync_failed_at == mono.t
+    c.now_ms()                                         # immediately afterwards: still throttled, no new request
+    assert len(c.session.calls) == 1 and c.stats["time_sync_failures"] == 1
+    mono.t += L.SYNC_FAILURE_RETRY_S                   # a full window after the failed attempt ended: retried
+    assert c.now_ms() == 3 * H
+    assert len(c.session.calls) == 2 and c.clock_source == "exchange-synced"
+
+
+def test_direct_sync_time_failure_is_recorded_and_reraised(monkeypatch, caplog):
+    c, mono = _expired_client(monkeypatch, [Resp(None, status=503)])
+    with caplog.at_level("WARNING", logger=L.logger.name):
+        with pytest.raises(L.FeedError, match="HTTP 503"):
+            c.sync_time()
+    assert c.stats["time_sync_failures"] == 1 and "HTTP 503" in c.last_time_sync_error
+    assert c.clock_source == "local-fallback" and c._sync_failed_at == mono.t and c.time_offset_ms == 0
+    assert any("sync_time" in r.getMessage() for r in caplog.records)
+    c.now_ms()                                         # the direct failure also throttles now_ms's retry
+    assert len(c.session.calls) == 1 and c.stats["time_sync_failures"] == 1
+
+
+def test_direct_sync_time_failure_after_success_keeps_stale_offset(monkeypatch):
+    c, _ = _expired_client(monkeypatch, [Resp({"serverTime": 3 * H}), Resp({"serverTime": float("inf")})])
+    assert c.sync_time() == H
+    with pytest.raises(L.FeedError, match="server_time_ms"):
+        c.sync_time()
+    assert c.clock_source == "stale-offset" and c.time_offset_ms == H
+    assert c.stats["time_sync_failures"] == 1 and "inf" in c.last_time_sync_error
