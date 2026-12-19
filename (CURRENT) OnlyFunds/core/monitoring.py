@@ -11,6 +11,7 @@ All PnL figures are net of fees and slippage; expectancy is in R.
 """
 from __future__ import annotations
 
+import datetime
 import json
 import os
 from typing import Any, Dict, List
@@ -25,14 +26,32 @@ def read_json(path: str) -> Any:
         return json.load(f)
 
 
+_TIME_TYPES = (datetime.date, datetime.time, datetime.timedelta, np.datetime64, np.timedelta64, pd.Period)
+_SPECIAL_FLOAT_TEXT = {"nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}
+
+
 def r_stats(r: pd.Series, pnl: pd.Series = None) -> Dict[str, Any]:
     """R statistics over finite r_multiple values.
 
     Missing/NaN/inf r_multiple entries (e.g. legacy trades closed with risk_amount 0, for which
     positions.close_trade_record emits NaN) are not silently dropped: they are counted and reported
-    as ``excluded_invalid_r`` with a ``note``. Non-numeric values raise ValueError.
+    as ``excluded_invalid_r`` with a ``note``. The texts 'nan', 'inf' and '-inf' (any case, surrounding
+    spaces ignored) count the same as the float values. Other non-numeric values raise ValueError, and so
+    do date/time dtypes and date/time/NaT values: pd.to_numeric would turn those into huge integers.
     """
     r = pd.Series(r, dtype=object) if not isinstance(r, pd.Series) else r
+    dtype = r.dtype
+    if not (pd.api.types.is_numeric_dtype(dtype) or pd.api.types.is_object_dtype(dtype)
+            or pd.api.types.is_string_dtype(dtype)):
+        raise ValueError(f"r_stats: r_multiple has non-numeric dtype {dtype} ({len(r)} entries); "
+                         "expected float R multiples")
+    if pd.api.types.is_object_dtype(dtype) or pd.api.types.is_string_dtype(dtype):
+        is_time = r.map(lambda x: x is pd.NaT or isinstance(x, _TIME_TYPES))
+        if is_time.any():
+            first = r[is_time]
+            raise ValueError(f"r_stats: r_multiple (dtype {dtype}) holds date/time value {first.iloc[0]!r} at index "
+                             f"{first.index[0]!r} ({int(is_time.sum())} date/time of {len(r)} entries)")
+        r = r.map(lambda x: float(x.strip()) if isinstance(x, str) and x.strip().lower() in _SPECIAL_FLOAT_TEXT else x)
     numeric = pd.to_numeric(r, errors="coerce")
     bad = r[numeric.isna() & r.notna()]
     if len(bad):
