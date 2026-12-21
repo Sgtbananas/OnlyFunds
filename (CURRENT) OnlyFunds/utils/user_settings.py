@@ -79,6 +79,34 @@ def load(path: str) -> Dict[str, Any]:
     return out
 
 
+SAVE_FAILED_NOTE = ("Your pair selection could not be saved. Your pairs still apply for this session; "
+                    "details were written to the log.")
+
+
+def save_failure_note(path: str, exc: BaseException) -> str:
+    """Plain-English note for a failed ``save`` of the pair selection, for showing to the user.
+
+    The full diagnostics (settings path, exception type and message) are logged at WARNING; the note itself never
+    contains a file path or exception class. A ``ValueError`` from validation shows its reason, because that is
+    about what the user chose; anything else (a disk or permission problem, a read-back mismatch) gets
+    ``SAVE_FAILED_NOTE``."""
+    if not isinstance(exc, BaseException):
+        raise TypeError(f"user_settings.save_failure_note: exc must be an exception, got {type(exc).__name__} "
+                        f"({exc!r}) for path {path!r}")
+    logger.warning("user_settings.save failed for '%s': %s: %s", path, type(exc).__name__, exc)
+    reason = str(exc).strip().rstrip(".")
+    if isinstance(exc, ValueError) and reason and not _mentions_path(reason, path):
+        return f"Your pair selection could not be saved: {reason}."
+    return SAVE_FAILED_NOTE
+
+
+def _mentions_path(text: str, path: str) -> bool:
+    if not isinstance(path, str) or not path:
+        return False
+    names = {path, os.path.abspath(path), os.path.dirname(os.path.abspath(path))}
+    return any(n and n in text for n in names) or "\\" in text or "/" in text
+
+
 def save(path: str, updates: Dict[str, Any]) -> Dict[str, Any]:
     """Merge ``updates`` into the saved preferences and write them atomically. Returns what was written.
 

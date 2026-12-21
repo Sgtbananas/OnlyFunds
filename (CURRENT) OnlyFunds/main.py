@@ -321,9 +321,10 @@ if st.sidebar.button("💾 Save my pair selection", disabled=not pairs):
         if user_settings.load(USER_SETTINGS_PATH).get("pairs") == list(pairs):   # report only what is on disk
             st.sidebar.success(f"Pair selection saved ({len(pairs)} pair(s)).")
         else:
-            st.sidebar.error("Pair selection was not saved (read-back did not match).")
-    except Exception as exc:
-        st.sidebar.error(f"Pair selection not saved: {exc}")
+            st.sidebar.error(user_settings.save_failure_note(USER_SETTINGS_PATH, RuntimeError(
+                f"read-back did not match the {len(pairs)} pair(s) just saved")))
+    except Exception as exc:   # shown in plain words; path and exception are logged by save_failure_note
+        st.sidebar.error(user_settings.save_failure_note(USER_SETTINGS_PATH, exc))
 st.sidebar.caption("Profile, strategy, interval and exit settings apply to this session only and are not saved.")
 
 st.sidebar.caption(f"Risk/trade {paper_settings.risk.risk_per_trade:.2%} · max position "
