@@ -374,9 +374,21 @@ class CoinExClient:
             raise ValueError(f"invalid order type {order_type}")
         if order_type != "market" and price is None:
             raise ValueError("price required for non-market orders")
+        amount = _order_number(amount, market, "amount")     # before any request
+        if price is not None:
+            price = _order_number(price, market, "price")
         info = self.get_market(market)
         if not info.tradable:
             raise CoinExError(None, f"{market} is not available for API trading (status={info.status})")
+        if ccy is not None and (not ccy or ccy not in (info.base_ccy, info.quote_ccy)):
+            raise _order_refused(market, f"ccy {ccy!r} is neither the base ({info.base_ccy}) nor the quote "
+                                         f"({info.quote_ccy}) currency")
+        if price is not None:
+            rounded = info.round_price(price)
+            if rounded <= 0:
+                raise _order_refused(market, f"price {price!r} rounds to zero at the market's "
+                                             f"{info.quote_precision} decimal places")
+            price = rounded
         if not (ccy and ccy == info.quote_ccy):  # amount in base currency
             amount = info.floor_amount(amount)
             if amount <= 0 or amount < info.min_amount:
@@ -384,7 +396,7 @@ class CoinExClient:
         body: Dict[str, Any] = {"market": market, "market_type": "SPOT", "side": side, "type": order_type,
                                 "amount": format_decimal(amount)}
         if price is not None:
-            body["price"] = format_decimal(info.round_price(price))
+            body["price"] = format_decimal(price)
         if client_id:
             body["client_id"] = client_id
         if ccy:
@@ -399,6 +411,28 @@ class CoinExClient:
         return self._request("POST", "/spot/cancel-order",
                              body={"market": market, "market_type": "SPOT", "order_id": int(order_id)},
                              signed=True, retry=False)
+
+
+def _order_refused(market: Any, problem: str) -> ValueError:
+    """Log a refused order and return the error for the caller to raise. Nothing has been sent."""
+    message = f"core.coinex_client.CoinExClient.place_order: {market}: {problem}; order refused, not sent"
+    logger.error(message)
+    return ValueError(message)
+
+
+def _order_number(value: Any, market: Any, field: str) -> float:
+    """An order amount or price as a float: a real number (not text or a bool), finite and above zero."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise _order_refused(market, f"{field} is not a number ({describe_kind(value)})")
+    try:
+        number = float(value)
+    except OverflowError:           # an integer too large for a float
+        number = math.inf
+    if not math.isfinite(number):
+        raise _order_refused(market, f"{field} {number!r} is not finite")
+    if number <= 0:
+        raise _order_refused(market, f"{field} {number!r} is not above zero")
+    return number
 
 
 def format_decimal(x: float) -> str:

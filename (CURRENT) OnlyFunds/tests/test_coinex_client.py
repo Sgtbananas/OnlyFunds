@@ -206,6 +206,60 @@ def test_order_validation(unlocked):
         c.place_order("BTCUSDT", "buy", "limit", 1)
 
 
+BAD_NUMBERS = [0, -1, -10, float("nan"), float("inf"), float("-inf"), 10 ** 400, "1", None, True]
+
+
+def assert_refused(caplog, exc, field):
+    text = str(exc.value)
+    assert "CoinExClient.place_order" in text and "BTCUSDT" in text and field in text and "not sent" in text
+    assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == [text]
+
+
+@pytest.mark.parametrize("ccy", ["USDT", "BTC", None])
+@pytest.mark.parametrize("amount", BAD_NUMBERS, ids=lambda v: repr(v)[:12])
+def test_order_refuses_a_bad_amount_before_any_request(unlocked, caplog, amount, ccy):
+    c = client([], allow_trading=True)
+    with pytest.raises(ValueError) as e:
+        c.place_order("BTCUSDT", "buy", "market", amount, ccy=ccy)
+    assert_refused(caplog, e, "amount")
+    assert c.session.calls == []
+
+
+@pytest.mark.parametrize("order_type", ["limit", "market"])
+@pytest.mark.parametrize("price", [p for p in BAD_NUMBERS if p is not None], ids=lambda v: repr(v)[:12])
+def test_order_refuses_a_bad_price_before_any_request(unlocked, caplog, price, order_type):
+    c = client([], allow_trading=True)
+    with pytest.raises(ValueError) as e:
+        c.place_order("BTCUSDT", "buy", order_type, 0.001, price=price)
+    assert_refused(caplog, e, "price")
+    assert c.session.calls == []
+
+
+@pytest.mark.parametrize("ccy", ["ETH", "usdt", ""])
+def test_order_refuses_an_unknown_currency(unlocked, caplog, ccy):
+    c = client([ok([MARKET])], allow_trading=True)
+    with pytest.raises(ValueError) as e:
+        c.place_order("BTCUSDT", "buy", "market", 10, ccy=ccy)
+    assert_refused(caplog, e, "ccy")
+    assert [call["method"] for call in c.session.calls] == ["GET"]      # the market lookup only
+
+
+def test_order_refuses_a_price_that_rounds_to_zero(unlocked, caplog):
+    c = client([ok([MARKET])], allow_trading=True)
+    with pytest.raises(ValueError) as e:
+        c.place_order("BTCUSDT", "buy", "limit", 0.001, price=0.004)
+    assert_refused(caplog, e, "rounds to zero")
+    assert [call["method"] for call in c.session.calls] == ["GET"]
+
+
+@pytest.mark.parametrize("ccy, amount, sent", [("USDT", 10, "10"), ("USDT", 10.5, "10.5"), ("BTC", 0.001, "0.001")])
+def test_valid_order_with_a_currency_is_still_sent(unlocked, ccy, amount, sent):
+    c = client([ok([MARKET]), ok({"order_id": 1})], allow_trading=True)
+    c.place_order("BTCUSDT", "buy", "market", amount, ccy=ccy)
+    assert json.loads(c.session.calls[1]["data"]) == {"market": "BTCUSDT", "market_type": "SPOT", "side": "buy",
+                                                      "type": "market", "amount": sent, "ccy": ccy}
+
+
 def test_top_usdt_markets_ranks_by_quote_volume():
     markets = [MARKET, {**MARKET, "market": "ETHUSDT", "base_ccy": "ETH"},
                {**MARKET, "market": "ETHBTC", "base_ccy": "ETH", "quote_ccy": "BTC"},
