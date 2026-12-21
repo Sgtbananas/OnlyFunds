@@ -182,7 +182,8 @@ class BinanceMarketClient:
 
     def get_tickers(self, markets: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         """24h tickers with a usable price. Binance lists inactive pairs at price zero, so an unusable row is left out and
-        logged instead of losing the whole list; a requested market without a usable row, or no usable row at all, raises."""
+        logged instead of losing the whole list; a requested market without a usable row, or no usable row at all, raises.
+        markets=None means every market; an empty list selects none."""
         where = "core.binance_market_client.get_tickers: /ticker/24hr"
         rows = self._get("/ticker/24hr")
         if not isinstance(rows, list):
@@ -201,7 +202,7 @@ class BinanceMarketClient:
                            "; ".join(problems[:MAX_LOGGED_ROWS]), f"; and {more} more" if more > 0 else "")
         if not out:
             raise BinanceMarketError(f"{where}: no usable ticker in {len(rows)} row(s)")
-        if not markets:
+        if markets is None:
             return out
         wanted = set(markets)
         absent = sorted(str(m) for m in wanted - {t["market"] for t in out})

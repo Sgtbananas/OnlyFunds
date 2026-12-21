@@ -241,23 +241,33 @@ def test_binance_requested_ticker_without_a_usable_row_is_refused():
         client.get_tickers(["BTCUSDT", "OLDUSDT", "GONEUSDT"])
 
 
+def test_binance_tickers_for_an_empty_selection_are_empty_and_only_none_means_every_market():
+    client = B.BinanceMarketClient(Session([ticker_row(), ticker_row("ETHUSDT")]))
+    assert client.get_tickers(markets=[]) == []
+    for everything in (client.get_tickers(), client.get_tickers(None)):
+        assert [t["market"] for t in everything] == ["BTCUSDT", "ETHUSDT"]
+    assert [t["market"] for t in client.get_tickers(["ETHUSDT"])] == ["ETHUSDT"]
+
+
+@pytest.mark.parametrize("markets", [None, []])
 @pytest.mark.parametrize("doc, reason", [
     ([], "no usable ticker in 0 row"),
     ([ticker_row(lastPrice="0.00000000")], "no usable ticker in 1 row"),
     ({"code": -1121}, "expected a list, got dict"),
     (None, "expected a list, got NoneType"),
 ])
-def test_binance_ticker_list_without_any_usable_row_is_refused(doc, reason):
+def test_binance_ticker_list_without_any_usable_row_is_refused(doc, reason, markets):
     with pytest.raises(B.BinanceMarketError, match=reason):
-        B.BinanceMarketClient(Session(doc)).get_tickers()
+        B.BinanceMarketClient(Session(doc)).get_tickers(markets)
 
 
-def test_binance_ticker_timeout_is_reported():
+@pytest.mark.parametrize("markets", [None, []])
+def test_binance_ticker_timeout_is_reported(markets):
     class TimingOut(Session):
         def request(self, method, url, **kwargs):
             raise requests.Timeout("slow")
     with pytest.raises(B.BinanceMarketError, match="could not be reached .Timeout."):
-        B.BinanceMarketClient(TimingOut(None)).get_tickers()
+        B.BinanceMarketClient(TimingOut(None)).get_tickers(markets)
 
 
 def test_paper_order_minimum_uses_the_selected_venue(selectable, monkeypatch):
