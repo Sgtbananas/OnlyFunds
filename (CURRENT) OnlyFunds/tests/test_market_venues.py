@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+import requests
 
 from core import binance_market_client as B
 from core import core_data, venues
@@ -166,6 +167,97 @@ def test_binance_missing_or_crossed_book_is_refused(book):
 def test_binance_quote_uses_best_bid_and_ask():
     quote = B.BinanceMarketClient(Session({"bids": [["99", "2"]], "asks": [["100", "3"]]})).get_quote("BTCUSDT")
     assert (quote.bid, quote.ask, quote.max_buy_qty) == (99.0, 100.0, 3.0)
+
+
+def ticker_row(name="BTCUSDT", **changes):
+    row = {"symbol": name, "lastPrice": "50000", "quoteVolume": "1234.50", "bidPrice": "49999", "askPrice": "50001", **changes}
+    return {k: v for k, v in row.items() if v != "MISSING"}
+
+
+def test_binance_tickers_keep_the_venue_strings_and_log_nothing_when_all_are_usable(caplog):
+    rows = [ticker_row(), ticker_row("ETHUSDT", lastPrice=3000.5, quoteVolume=None, bidPrice="0.00000000", askPrice=None),
+            ticker_row("SOLUSDT", quoteVolume="MISSING", bidPrice="MISSING", askPrice="MISSING")]
+    client = B.BinanceMarketClient(Session(rows))
+    assert client.get_tickers() == [
+        {"market": "BTCUSDT", "last": "50000", "value": "1234.50", "bid": "49999", "ask": "50001"},
+        {"market": "ETHUSDT", "last": 3000.5, "value": "0", "bid": "0.00000000", "ask": None},
+        {"market": "SOLUSDT", "last": "50000", "value": "0", "bid": None, "ask": None}]
+    assert [t["market"] for t in client.get_tickers(["SOLUSDT"])] == ["SOLUSDT"]
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("changes, reason", [
+    ({"lastPrice": "0.00000000"}, "lastPrice 0.00000000 is not above zero"),
+    ({"lastPrice": "-1"}, "lastPrice -1 is not above zero"),
+    ({"lastPrice": "NaN"}, "lastPrice is not a plain decimal"),
+    ({"lastPrice": "Infinity"}, "lastPrice is not a plain decimal"),
+    ({"lastPrice": float("nan")}, "lastPrice is not finite"),
+    ({"lastPrice": "1e999"}, "lastPrice is not finite"),
+    ({"lastPrice": True}, "lastPrice is bool, not a number"),
+    ({"lastPrice": "cheap"}, "lastPrice is not a plain decimal"),
+    ({"lastPrice": ""}, "lastPrice is not a plain decimal"),
+    ({"lastPrice": None}, "lastPrice is NoneType, not a number"),
+    ({"lastPrice": "MISSING"}, "lastPrice is NoneType, not a number"),
+    ({"quoteVolume": "NaN"}, "quoteVolume is not a plain decimal"),
+    ({"quoteVolume": "-5"}, "quoteVolume -5 is negative"),
+    ({"bidPrice": []}, "bidPrice is list, not a number"),
+    ({"bidPrice": "-1"}, "bidPrice -1 is negative"),
+    ({"askPrice": False}, "askPrice is bool, not a number"),
+    ({"askPrice": "Infinity"}, "askPrice is not a plain decimal"),
+])
+def test_binance_unusable_ticker_rows_are_left_out_and_logged(changes, reason, caplog):
+    client = B.BinanceMarketClient(Session([ticker_row("BADUSDT", **changes), ticker_row()]))
+    assert [(t["market"], t["last"]) for t in client.get_tickers()] == [("BTCUSDT", "50000")]
+    [record] = caplog.records
+    assert record.levelname == "WARNING"
+    assert "get_tickers" in record.getMessage() and "left out 1 of 2 row(s)" in record.getMessage()
+    assert f"row 0 (BADUSDT): {reason}" in record.getMessage()
+
+
+@pytest.mark.parametrize("row, reason", [
+    (ticker_row(None), "row 0: symbol is not a non-empty string (NoneType)"),
+    (ticker_row(""), "row 0: symbol is not a non-empty string (str)"),
+    (ticker_row(["BTCUSDT"]), "row 0: symbol is not a non-empty string (list)"),
+    (None, "row 0: expected an object, got NoneType"),
+    ("BTCUSDT", "row 0: expected an object, got str"),
+])
+def test_binance_ticker_rows_without_a_symbol_are_left_out_and_logged(row, reason, caplog):
+    assert [t["market"] for t in B.BinanceMarketClient(Session([row, ticker_row()])).get_tickers()] == ["BTCUSDT"]
+    assert reason in caplog.text
+
+
+def test_binance_ticker_warning_counts_every_row_but_spells_out_only_a_few(caplog):
+    rows = [ticker_row(f"OLD{i}USDT", lastPrice="0.00000000") for i in range(B.MAX_LOGGED_ROWS + 3)] + [ticker_row()]
+    assert len(B.BinanceMarketClient(Session(rows)).get_tickers()) == 1
+    [record] = caplog.records
+    assert f"left out {B.MAX_LOGGED_ROWS + 3} of {len(rows)} row(s)" in record.getMessage()
+    assert record.getMessage().count("not above zero") == B.MAX_LOGGED_ROWS
+    assert record.getMessage().endswith("; and 3 more")
+
+
+def test_binance_requested_ticker_without_a_usable_row_is_refused():
+    client = B.BinanceMarketClient(Session([ticker_row("OLDUSDT", lastPrice="0.00000000"), ticker_row()]))
+    with pytest.raises(B.BinanceMarketError, match="no usable ticker for requested GONEUSDT, OLDUSDT in 2 row"):
+        client.get_tickers(["BTCUSDT", "OLDUSDT", "GONEUSDT"])
+
+
+@pytest.mark.parametrize("doc, reason", [
+    ([], "no usable ticker in 0 row"),
+    ([ticker_row(lastPrice="0.00000000")], "no usable ticker in 1 row"),
+    ({"code": -1121}, "expected a list, got dict"),
+    (None, "expected a list, got NoneType"),
+])
+def test_binance_ticker_list_without_any_usable_row_is_refused(doc, reason):
+    with pytest.raises(B.BinanceMarketError, match=reason):
+        B.BinanceMarketClient(Session(doc)).get_tickers()
+
+
+def test_binance_ticker_timeout_is_reported():
+    class TimingOut(Session):
+        def request(self, method, url, **kwargs):
+            raise requests.Timeout("slow")
+    with pytest.raises(B.BinanceMarketError, match="could not be reached .Timeout."):
+        B.BinanceMarketClient(TimingOut(None)).get_tickers()
 
 
 def test_paper_order_minimum_uses_the_selected_venue(selectable, monkeypatch):

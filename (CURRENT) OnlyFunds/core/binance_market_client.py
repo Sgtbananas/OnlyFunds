@@ -25,6 +25,7 @@ MAX_KLINES = 1000
 INTERVALS = ("5m", "15m", "30m", "1h", "4h", "1d")
 ASSUMED_FEE_RATE = 0.002       # conservative placeholder; paper settings supply the fee actually charged
 DEFAULT_MIN_NOTIONAL = 5.0
+MAX_LOGGED_ROWS = 10           # unusable ticker rows spelled out in one warning; the rest are counted
 ALLOWED_PATHS = frozenset({"/exchangeInfo", "/klines", "/depth", "/ticker/24hr", "/ticker/price"})
 MIN_CANDLE_MS = 1_230_768_000_000      # 2009-01-01T00:00:00Z: no candle of this venue opens earlier
 _DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
@@ -83,6 +84,26 @@ def _candle_problem(o: float, h: float, l: float, c: float, volumes: Iterable[fl
     if l > min(o, c):
         return "low is above open or close"
     return None
+
+
+def _ticker_row(row: Any, where: str) -> Dict[str, Any]:
+    """One checked 24h ticker row. The venue's own decimal strings are kept; anything unusable raises BinanceMarketError."""
+    if not isinstance(row, dict):
+        raise BinanceMarketError(f"{where}: expected an object, got {type(row).__name__}")
+    symbol = row.get("symbol")
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise BinanceMarketError(f"{where}: symbol is not a non-empty string ({type(symbol).__name__})")
+    where = f"{where} ({symbol[:40]})"
+    last = row.get("lastPrice")
+    if _plain_number(last, where, "lastPrice") <= 0:
+        raise BinanceMarketError(f"{where}: lastPrice {str(last)[:40]} is not above zero")
+    for field in ("quoteVolume", "bidPrice", "askPrice"):
+        value = row.get(field)
+        if value is not None and _plain_number(value, where, field) < 0:
+            raise BinanceMarketError(f"{where}: {field} {str(value)[:40]} is negative")
+    volume = row.get("quoteVolume")
+    return {"market": symbol, "last": last, "value": "0" if volume is None else volume, "bid": row.get("bidPrice"),
+            "ask": row.get("askPrice")}
 
 
 def _decimals(step: Any) -> int:
@@ -160,13 +181,33 @@ class BinanceMarketClient:
         return max([self._min_notional.get(n, DEFAULT_MIN_NOTIONAL) for n in names] or [DEFAULT_MIN_NOTIONAL])
 
     def get_tickers(self, markets: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """24h tickers with a usable price. Binance lists inactive pairs at price zero, so an unusable row is left out and
+        logged instead of losing the whole list; a requested market without a usable row, or no usable row at all, raises."""
+        where = "core.binance_market_client.get_tickers: /ticker/24hr"
         rows = self._get("/ticker/24hr")
         if not isinstance(rows, list):
-            raise BinanceMarketError("Binance ticker list has an unexpected shape")
-        wanted = set(markets) if markets else None
-        out = [{"market": r["symbol"], "last": r["lastPrice"], "value": r.get("quoteVolume", "0"), "bid": r.get("bidPrice"),
-                "ask": r.get("askPrice")} for r in rows if isinstance(r, dict) and r.get("symbol") and r.get("lastPrice")]
-        return [t for t in out if t["market"] in wanted] if wanted else out
+            raise BinanceMarketError(f"{where}: Binance ticker list has an unexpected shape: expected a list, got "
+                                     f"{type(rows).__name__}")
+        out: List[Dict[str, Any]] = []
+        problems: List[str] = []
+        for i, row in enumerate(rows):
+            try:
+                out.append(_ticker_row(row, f"row {i}"))
+            except BinanceMarketError as exc:
+                problems.append(str(exc))
+        if problems:
+            more = len(problems) - MAX_LOGGED_ROWS
+            logger.warning("%s: left out %s of %s row(s) as unusable: %s%s", where, len(problems), len(rows),
+                           "; ".join(problems[:MAX_LOGGED_ROWS]), f"; and {more} more" if more > 0 else "")
+        if not out:
+            raise BinanceMarketError(f"{where}: no usable ticker in {len(rows)} row(s)")
+        if not markets:
+            return out
+        wanted = set(markets)
+        absent = sorted(str(m) for m in wanted - {t["market"] for t in out})
+        if absent:
+            raise BinanceMarketError(f"{where}: no usable ticker for requested {', '.join(absent)} in {len(rows)} row(s)")
+        return [t for t in out if t["market"] in wanted]
 
     def get_ticker(self, market: str) -> Dict[str, Any]:
         row = self._get("/ticker/price", {"symbol": market})
