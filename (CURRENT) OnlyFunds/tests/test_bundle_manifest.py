@@ -4,10 +4,12 @@ import io
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import textwrap
 import zipfile
+import zlib
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -269,6 +271,74 @@ def test_invalid_inputs_are_rejected_and_nothing_is_written(tmp_path, case):
     assert code in codes(out), (case, codes(out))
     assert tree(b) == before and not os.path.exists(os.path.join(b, BM.MANIFEST_NAME))
     assert out["readiness"]["ready_for_intake_preflight"] is False
+
+
+MEMBER = "ZZAUSDT-1d-2024-03-02.csv"
+REL = "ZZAUSDT/ZZAUSDT-1d-2024-03-02.zip"
+
+
+def _zip(payload, method=zipfile.ZIP_DEFLATED):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", method) as zf:
+        zf.writestr(MEMBER, payload)
+    return buf.getvalue()
+
+
+def _patch_header(data, crc=None, compressed=None, size=None):
+    """Rewrite fields of the only member's central-directory header (what zipfile trusts)."""
+    out, at = bytearray(data), data.rindex(b"PK\x01\x02")
+    for offset, value in ((16, crc), (20, compressed), (24, size)):
+        if value is not None:
+            struct.pack_into("<I", out, at + offset, value)
+    return bytes(out)
+
+
+def _broken_stream():
+    out = bytearray(_zip(b"1,2,3\n" * 50))
+    out[30 + len(MEMBER)] = 0xFF        # the first deflate byte: a reserved block type, so zlib.error
+    return bytes(out)
+
+
+def _past_the_end():
+    data = _zip(b"1,2,3\n", zipfile.ZIP_STORED)
+    return _patch_header(data, compressed=len(data) * 2)
+
+
+BIG = b"7" * (BM.MAX_MEMBER_BYTES + 1)
+BAD_MEMBERS = {
+    "wrong_crc": (lambda: _patch_header(_zip(b"1,2,3\n"), crc=1), "CRC"),
+    "changed_stored_byte": (lambda: _zip(b"1,2,3\n", zipfile.ZIP_STORED).replace(b"1,2,3", b"1,2,4"), "CRC"),
+    "broken_stream": (_broken_stream, "cannot be read (error"),
+    "truncated_stream": (lambda: _patch_header(_zip(bytes(range(256))), compressed=20), "cannot be read"),
+    "data_past_the_end": (_past_the_end, "cannot be read (EOFError"),
+    "understated_size": (lambda: _patch_header(_zip(BIG), size=10), "decompresses to more than"),
+    "understated_size_forged_crc": (lambda: _patch_header(_zip(BIG), size=10, crc=zlib.crc32(BIG[:10])),
+                                    "CRC"),
+    "small_but_understated_forged_crc": (lambda: _patch_header(_zip(b"1,2,3\n"), size=3, crc=zlib.crc32(b"1,2")),
+                                         "CRC"),
+    "small_but_understated": (lambda: _patch_header(_zip(b"1,2,3\n"), size=3), "holds 6 bytes"),
+    "overstated_size": (lambda: _patch_header(_zip(b"1,2,3\n"), size=60), "holds 6 bytes"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(BAD_MEMBERS))
+def test_member_data_that_does_not_match_its_header_is_rejected(tmp_path, case):
+    craft, words = BAD_MEMBERS[case]
+    data = craft()
+    problems = BM._check_zip(data, MEMBER, REL)
+    assert [p["code"] for p in problems] == ["ARCHIVE_MALFORMED"]
+    assert words in problems[0]["detail"] and problems[0]["file"] == REL
+    b = make(tmp_path)
+    put_day(b, "ZZAUSDT", date(2024, 3, 2), data=data)      # its published checksum matches these bytes
+    out = build(b)
+    assert out["status"] == "REJECTED" and out["exit_code"] == 2 and problems[0] in out["problems"]
+    assert not os.path.exists(os.path.join(b, BM.MANIFEST_NAME))
+
+
+@pytest.mark.parametrize("method", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
+def test_a_member_of_exactly_the_size_limit_passes(method):
+    assert BM._check_zip(_zip(BIG[:-1], method), MEMBER, REL) == []
+    assert [p["code"] for p in BM._check_zip(_zip(BIG, method), MEMBER, REL)] == ["ARCHIVE_MALFORMED"]
 
 
 def test_duplicate_archive_bytes_are_rejected_even_past_the_member_check(tmp_path, monkeypatch):

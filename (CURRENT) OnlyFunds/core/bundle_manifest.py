@@ -14,8 +14,8 @@ intake stays the only gate: after building, run the intake's ``preflight`` on th
   file or folder, no links, nothing larger than the intake's limits; monthly archives are refused (pending D-P1);
 - pairing: every archive has its checksum file and every checksum file its archive;
 - checksum: one line ``<sha256>  <archive name>`` naming this archive, equal to the archive's SHA-256;
-- archive: a zip with exactly one unencrypted member ``<SYMBOL>-1d-<date>.csv`` within the size limit (the bar
-  itself is parsed by the intake);
+- archive: a zip with exactly one unencrypted member ``<SYMBOL>-1d-<date>.csv`` whose data is read in full:
+  intact (CRC-32), within the size limit and as long as its header says (the bar itself is parsed by the intake);
 - dates: real calendar dates in the requested role's window (CONSUMED is never accepted; WARMUP and HOLDOUT only
   once eligible), no gaps per symbol, the same archive bytes never used twice;
 - provenance: ``retrieved_at`` has a time zone, is not in the future and is after the last bar closed;
@@ -37,6 +37,7 @@ bundle folder or a usage error).
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import io
 import json
@@ -46,6 +47,7 @@ import stat
 import sys
 import time
 import zipfile
+import zlib
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -209,6 +211,20 @@ def _check_zip(data: bytes, member: str, rel: str) -> List[Dict[str, str]]:
         return [_p("ARCHIVE_MALFORMED", "unsupported compression", rel)]
     if info.file_size > MAX_MEMBER_BYTES:
         return [_p("ARCHIVE_MALFORMED", f"the member is larger than {MAX_MEMBER_BYTES} bytes", rel)]
+    # zipfile cuts the data off at the declared size, which would hide a longer stream. Reading through a copy with a
+    # larger size shows the real length and checks the CRC over all of it; the read itself stays bounded.
+    probe = copy.copy(info)
+    probe.file_size = 2 * MAX_MEMBER_BYTES
+    try:
+        with zf.open(probe) as f:
+            size = len(f.read(MAX_MEMBER_BYTES + 1))
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, OSError, ValueError, EOFError, RuntimeError) as e:
+        return [_p("ARCHIVE_MALFORMED", f"the member {member!r} cannot be read ({e.__class__.__name__}: {e})", rel)]
+    if size > MAX_MEMBER_BYTES:
+        return [_p("ARCHIVE_MALFORMED", f"the member decompresses to more than {MAX_MEMBER_BYTES} bytes, but its "
+                   f"header says {info.file_size}", rel)]
+    if size != info.file_size:
+        return [_p("ARCHIVE_MALFORMED", f"the member holds {size} bytes, but its header says {info.file_size}", rel)]
     return []
 
 
