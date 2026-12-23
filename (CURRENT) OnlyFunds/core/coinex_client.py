@@ -316,9 +316,8 @@ class CoinExClient:
 
     # --------------------------------------------------------------- private
     def get_spot_balance(self) -> Dict[str, Dict[str, float]]:
-        data = self._request("GET", "/assets/spot/balance", signed=True) or []
-        return {d["ccy"]: {"available": float(d.get("available", 0)), "frozen": float(d.get("frozen", 0))}
-                for d in data}
+        """Available and frozen amount per currency. An empty list means no balances; any malformed row refuses the whole reply."""
+        return _validated_balances(self._request("GET", "/assets/spot/balance", signed=True))
 
     def sync_time(self) -> int:
         """Measure the clock offset against GET /time (signed requests are only valid for 5 s by default)."""
@@ -433,6 +432,44 @@ def _order_number(value: Any, market: Any, field: str) -> float:
     if number <= 0:
         raise _order_refused(market, f"{field} {number!r} is not above zero")
     return number
+
+
+def _balance_refused(problem: str) -> CoinExError:
+    """Log an unusable balance reply and return the error for the caller to raise."""
+    message = f"core.coinex_client.CoinExClient.get_spot_balance: {problem}; balances refused"
+    logger.error(message)
+    return CoinExError(None, message)
+
+
+def _validated_balances(data: Any) -> Dict[str, Dict[str, float]]:
+    """Every balance row checked. Nothing is skipped, repaired or defaulted to zero."""
+    if not isinstance(data, list):
+        raise _balance_refused(f"expected a list, got {describe_kind(data)}")
+    balances: Dict[str, Dict[str, float]] = {}
+    for i, row in enumerate(data):
+        if not isinstance(row, dict):
+            raise _balance_refused(f"row {i}: expected an object, got {describe_kind(row)}")
+        if "ccy" not in row:
+            raise _balance_refused(f"row {i}: ccy is missing")
+        ccy = row["ccy"]
+        if not isinstance(ccy, str) or not ccy.strip():
+            raise _balance_refused(f"row {i}: ccy is not a currency name ({describe_kind(ccy)})")
+        where = f"row {i} ({ccy[:20]!r})"
+        if ccy in balances:
+            raise _balance_refused(f"{where}: ccy repeats an earlier row")
+        amounts: Dict[str, float] = {}
+        for field in ("available", "frozen"):
+            if field not in row:
+                raise _balance_refused(f"{where}: {field} is missing")
+            try:
+                number = _candle_number(row[field], where, field)
+            except CandleDataError as exc:
+                raise _balance_refused(str(exc)) from exc
+            if number < 0:
+                raise _balance_refused(f"{where}: {field} {number!r} is negative")
+            amounts[field] = number
+        balances[ccy] = amounts
+    return balances
 
 
 def format_decimal(x: float) -> str:

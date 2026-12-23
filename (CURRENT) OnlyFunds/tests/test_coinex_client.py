@@ -326,3 +326,72 @@ def test_reconciliation_queries_are_signed_and_shaped():
     assert "X-COINEX-SIGN" in c.session.calls[0]["headers"]
     c.get_finished_orders("BTCUSDT")
     assert "/v2/spot/finished-order?" in c.session.calls[1]["url"]
+
+
+def balance_row(**changes):
+    return {**{"ccy": "USDT", "available": "10.5", "frozen": "1"}, **changes}
+
+
+def balance_row_without(field):
+    return {k: v for k, v in balance_row().items() if k != field}
+
+
+def assert_balance_refused(caplog, data, *parts):
+    c = client([ok(data)])
+    with pytest.raises(cx.CoinExError) as e:
+        c.get_spot_balance()
+    text = e.value.message
+    assert text.startswith("core.coinex_client.CoinExClient.get_spot_balance: ")
+    for part in parts:
+        assert part in text
+    assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == [text]
+    assert len(c.session.calls) == 1        # a malformed reply is not retried
+
+
+def test_balance_accepts_text_and_numeric_amounts_and_an_empty_list():
+    rows = [balance_row(), balance_row(ccy="BTC", available=0, frozen=0.25), balance_row(ccy="X", available="1e-8")]
+    assert client([ok(rows)]).get_spot_balance() == {
+        "USDT": {"available": 10.5, "frozen": 1.0}, "BTC": {"available": 0.0, "frozen": 0.25},
+        "X": {"available": 1e-8, "frozen": 1.0}}
+    assert client([ok([])]).get_spot_balance() == {}
+
+
+@pytest.mark.parametrize("data", [None, {}, balance_row(), "", "USDT", 0, False])
+def test_balance_refuses_a_payload_that_is_not_a_list(caplog, data):
+    assert_balance_refused(caplog, data, "expected a list")
+
+
+@pytest.mark.parametrize("row", [None, "USDT", ["USDT", "1", "0"], 5])
+def test_balance_refuses_a_row_that_is_not_an_object(caplog, row):
+    assert_balance_refused(caplog, [balance_row(), row], "row 1", "expected an object")
+
+
+@pytest.mark.parametrize("row", [balance_row_without("ccy")] + [balance_row(ccy=c) for c in (None, "", "  ", 7, ["USDT"])])
+def test_balance_refuses_a_missing_or_unusable_currency(caplog, row):
+    assert_balance_refused(caplog, [row], "row 0", "ccy")
+
+
+def test_balance_refuses_a_repeated_currency(caplog):
+    assert_balance_refused(caplog, [balance_row(), balance_row(available="99")], "row 1", "'USDT'", "repeats")
+
+
+@pytest.mark.parametrize("field", ["available", "frozen"])
+def test_balance_refuses_a_missing_amount(caplog, field):
+    assert_balance_refused(caplog, [balance_row_without(field)], "row 0", "'USDT'", f"{field} is missing")
+
+
+@pytest.mark.parametrize("field", ["available", "frozen"])
+@pytest.mark.parametrize("value, problem", [
+    (None, "not a number"), (True, "not a number"), ([], "not a number"), ("", "not a plain decimal"),
+    ("abc", "not a plain decimal"), ("1_000", "not a plain decimal"), ("nan", "not finite"), ("inf", "not finite"),
+    (float("nan"), "not finite"), (float("inf"), "not finite"), (10 ** 400, "not finite"), ("-0.1", "negative"),
+    (-1, "negative")])
+def test_balance_refuses_an_unusable_amount(caplog, field, value, problem):
+    assert_balance_refused(caplog, [balance_row(**{field: value})], "row 0", "'USDT'", field, problem)
+
+
+def test_balance_timeout_is_a_network_error():
+    c = client([requests.Timeout("t")] * 3)
+    with pytest.raises(cx.CoinExNetworkError):
+        c.get_spot_balance()
+    assert len(c.session.calls) == 3
