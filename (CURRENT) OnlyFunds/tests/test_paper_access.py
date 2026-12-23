@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 
 import numpy as np
@@ -27,6 +28,7 @@ from core import paper_contract as PC
 from core import paper_wire as PW
 from core import universe_comparison as U
 from core.research_engine import datasets as RD
+from tests.shared_fixture import shared
 from tests.test_market_intake import make_bundle, make_calibration, tree
 
 APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -162,14 +164,16 @@ def refused(fn, *a, **k):
 
 
 def copy_state(src, dst):
-    shutil.copytree(src, dst)
+    """A private copy of a state folder (about 8,400 small files). Contents only, no timestamps: nothing reads them."""
+    jobs = []
+    shutil.copytree(src, dst, copy_function=lambda a, b: jobs.append((a, b)))      # folders now, files below
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda job: shutil.copyfile(*job), jobs))                    # list(): a failed copy raises
     return dst
 
 
 # ======================================================================== the shared synthetic world
-@pytest.fixture(scope="module")
-def world(tmp_path_factory):
-    root = tmp_path_factory.mktemp("access_world")
+def build_world(root):
     w = {"root": root}
     i0, cal = str(root / "intake0"), str(root / "cal")
     imp(str(root / "b_exp"), i0, "EXPLORATION", {s: EXP for s in SYMS}, datetime(2025, 1, 2, tzinfo=UTC), T_CAL)
@@ -201,6 +205,12 @@ def world(tmp_path_factory):
     w["intake2"] = i2
     w["trees"] = {k: tree(w[k]) for k in ("intake0", "intake1", "intake2", "cal", "accessA0", "accessB0",
                                           "accessA1")}
+    return w
+
+
+@pytest.fixture(scope="module")
+def world(tmp_path_factory):
+    w = shared("access_world", build_world, tmp_path_factory)
     yield w
     assert {k: tree(w[k]) for k in w["trees"]} == w["trees"], "the shared states are only ever copied, never changed"
 

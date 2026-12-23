@@ -236,6 +236,7 @@ def run(files: List[str], workers: int, out_dir: str, guard: Optional[Tuple[str,
         cmd = [sys.executable, "-B", "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider",
                "--basetemp", os.path.join(temp_root, f"w{i}"), "--junitxml", xml]
         env = cap_threads(dict(os.environ), workers)
+        env["OF2_SHARED_FIXTURES"] = os.path.join(temp_root, "shared")      # tests/shared_fixture.py: built once per run
         env.pop(SHARD_ENV, None)
         if shards:
             cmd += ["-p", PLUGIN]

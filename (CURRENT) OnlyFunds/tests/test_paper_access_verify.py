@@ -1,11 +1,12 @@
 """P5A: the independent two-phase verifier, on the P4 synthetic fixtures with a simulated UTC clock.
 
 The world (fixture symbols, seeded walks, EXPLORATION 2024, warm-up 2027-01-01..04-30, holdout from 2027-05-01) is the
-P4 test world, built afresh in temporary folders for this module. Forgeries that keep every hash and the journal chain
+P4 test world, built afresh in temporary folders for each suite run. Forgeries that keep every hash and the journal chain
 consistent are made by rewriting the chain, so only recalculation (or a cross-record link) can catch them. Nothing is
 fetched, no real data exists and production real access stays disabled.
 """
 import builtins
+import copy
 import hashlib
 import io
 import json
@@ -24,6 +25,7 @@ from core import paper_access as A
 from core import paper_access_verify as V
 from core import paper_contract as PC
 from core.research_engine.jobs import GENESIS, canonical, digest_line
+from tests.shared_fixture import shared
 from tests.test_market_intake import tree
 from tests.test_paper_access import (DUE, HOLD, NORMAL, T_EVAL, T_HOLD, UTC, approval, copy_state,  # noqa: F401
                                      imp, world, write_approval)
@@ -31,15 +33,28 @@ from tests.test_paper_access import (DUE, HOLD, NORMAL, T_EVAL, T_HOLD, UTC, app
 APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+@pytest.fixture(scope="module")
+def evaluated(world, tmp_path_factory):
+    """The world with plan A evaluated once. Tests get private copies (``done``); this one must never change."""
+    def build(root):
+        e = {"intake": copy_state(world["intake2"], str(root / "intake")),
+             "access": copy_state(world["accessA1"], str(root / "access"))}
+        e["eval"] = A.evaluate(world["A"], world["anchorA"], e["intake"], world["cal"], e["access"], now=T_EVAL)
+        assert e["eval"]["status"] == "EVALUATED", e["eval"]
+        e["trees"] = {k: tree(e[k]) for k in ("intake", "access")}
+        return e
+    e = shared("access_evaluated", build, tmp_path_factory)
+    yield e
+    assert {k: tree(e[k]) for k in e["trees"]} == e["trees"], "the evaluated states are only ever copied, never changed"
+
+
 @pytest.fixture
-def done(world, tmp_path):
+def done(world, evaluated, tmp_path):
     """A private copy of the world with plan A evaluated once."""
     e = dict(world, tmp=tmp_path)
-    e["intake"] = copy_state(world["intake2"], str(tmp_path / "intake"))
-    e["access"] = copy_state(world["accessA1"], str(tmp_path / "access"))
-    out = A.evaluate(e["A"], e["anchorA"], e["intake"], e["cal"], e["access"], now=T_EVAL)
-    assert out["status"] == "EVALUATED", out
-    e["eval"] = out
+    for k in ("intake", "access"):
+        e[k] = copy_state(evaluated[k], str(tmp_path / k))
+    e["eval"] = copy.deepcopy(evaluated["eval"])
     return e
 
 

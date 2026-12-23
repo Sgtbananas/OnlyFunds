@@ -29,5 +29,13 @@ def _hand_set_sync_counts_as_verified(monkeypatch):
     monkeypatch.setattr(cls, "_clock_status_at", status)
 
 
+# Forcing every small file to the disk only matters in a power cut, which no test simulates; it was about a quarter of
+# the paper-access setup (8,457 calls, 93 s; 23 Dec 2026). Subprocesses the tests start still do it.
+def _no_fsync(fd):
+    os.fstat(fd if isinstance(fd, int) else fd.fileno())         # a closed or invalid file still raises
+
+
+os.fsync = _no_fsync
+
 if not os.environ.get("OF2_LOG_DIR"):
     os.environ["OF2_LOG_DIR"] = tempfile.mkdtemp(prefix="of2_test_logs_")

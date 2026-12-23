@@ -4,6 +4,12 @@
  "source": "JUnit testcase times (setup + call + teardown), summed per file",
  "measured_later": {"test_model_card_load.py": "serial, network-guarded, 1 Dec 2026, same machine while another full test was running"},
  "fast_limit_s": 20.0,
+ "shared_setup": {
+  "access_world": [
+   "test_paper_access.py",
+   "test_paper_access_verify.py"
+  ]
+ },
  "files": {
   "test_app.py": 16.08,
   "test_audit_backtest.py": 0.56,
