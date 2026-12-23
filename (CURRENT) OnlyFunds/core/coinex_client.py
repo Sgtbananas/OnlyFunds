@@ -95,6 +95,32 @@ class TradingLockedError(RuntimeError):
 AUTH_ERROR_CODES = {4005, 4006, 4007, 4008, 4010, 4011, 4017}
 
 
+MAX_LOGGED_MARKETS = 10        # unusable market rows spelled out in one warning; the rest are counted
+MAX_PRECISION = 30             # decimal places; more than this is not a real market
+
+
+def _market_number(row: Dict[str, Any], field: str) -> float:
+    """A finite number >= 0 from a /spot/market row. Raises ValueError naming the market and field; nothing is defaulted."""
+    where = f"core.coinex_client.MarketInfo.from_api: market {str(row.get('market'))[:20]!r}"
+    if row.get(field) is None:
+        raise ValueError(f"{where}: {field} is missing")
+    try:
+        number = _candle_number(row[field], where, field)
+    except CandleDataError as exc:
+        raise ValueError(str(exc)) from exc
+    if number < 0:
+        raise ValueError(f"{where}: {field} {number!r} is negative")
+    return number
+
+
+def _market_precision(row: Dict[str, Any], field: str) -> int:
+    number = _market_number(row, field)
+    if number != int(number) or number > MAX_PRECISION:
+        raise ValueError(f"core.coinex_client.MarketInfo.from_api: market {str(row.get('market'))[:20]!r}: {field} "
+                         f"{number!r} is not a whole number from 0 to {MAX_PRECISION}")
+    return int(number)
+
+
 @dataclass(frozen=True)
 class MarketInfo:
     market: str
@@ -122,15 +148,19 @@ class MarketInfo:
 
     @classmethod
     def from_api(cls, d: Dict[str, Any]) -> "MarketInfo":
+        """One checked /spot/market row. A missing or malformed number raises ValueError; a real zero is kept."""
+        market = d.get("market")
+        if not isinstance(market, str) or not market.strip():
+            raise ValueError(f"core.coinex_client.MarketInfo.from_api: market is not a name ({describe_kind(market)})")
         return cls(
-            market=d["market"],
+            market=market,
             base_ccy=d.get("base_ccy", ""),
             quote_ccy=d.get("quote_ccy", ""),
-            base_precision=int(d.get("base_ccy_precision", 8)),
-            quote_precision=int(d.get("quote_ccy_precision", 8)),
-            min_amount=float(d.get("min_amount", 0) or 0),
-            maker_fee_rate=float(d.get("maker_fee_rate", 0.002) or 0.002),
-            taker_fee_rate=float(d.get("taker_fee_rate", 0.002) or 0.002),
+            base_precision=_market_precision(d, "base_ccy_precision"),
+            quote_precision=_market_precision(d, "quote_ccy_precision"),
+            min_amount=_market_number(d, "min_amount"),
+            maker_fee_rate=_market_number(d, "maker_fee_rate"),
+            taker_fee_rate=_market_number(d, "taker_fee_rate"),
             status=str(d.get("status", "")),
             api_trading=bool(d.get("is_api_trading_available", False)),
         )
@@ -261,8 +291,27 @@ class CoinExClient:
     # ---------------------------------------------------------------- public
     def get_markets(self, refresh: bool = False, ttl: float = 600.0) -> Dict[str, MarketInfo]:
         if refresh or not self._markets or time.time() - self._markets_ts > ttl:
+            where = "core.coinex_client.CoinExClient.get_markets: /spot/market"
             data = self._request("GET", "/spot/market") or []
-            self._markets = {d["market"]: MarketInfo.from_api(d) for d in data if "market" in d}
+            if not isinstance(data, list):
+                raise CoinExError(None, f"{where}: expected a list, got {describe_kind(data)}")
+            markets, problems = {}, []
+            for i, row in enumerate(data):
+                try:
+                    if not isinstance(row, dict):
+                        raise ValueError(f"expected an object, got {describe_kind(row)}")
+                    info = MarketInfo.from_api(row)
+                except ValueError as exc:
+                    problems.append(f"row {i}: {exc}")
+                    continue
+                markets[info.market] = info
+            if problems:
+                more = len(problems) - MAX_LOGGED_MARKETS
+                logger.warning("%s: skipped %s of %s row(s) as unusable: %s%s", where, len(problems), len(data),
+                               "; ".join(problems[:MAX_LOGGED_MARKETS]), f"; and {more} more" if more > 0 else "")
+                if not markets:
+                    raise CoinExError(None, f"{where}: no usable market in {len(data)} row(s); first problem: {problems[0]}")
+            self._markets = markets
             self._markets_ts = time.time()
         return self._markets
 

@@ -33,13 +33,23 @@ def update_historical_data(symbols: Iterable[str], interval: str = "5m", lookbac
     for pair in symbols:
         try:
             df = fetch_klines(pair, interval, lookback)
-            if not df.empty:
-                ok.append(pair)
+            if df is None or df.empty:
+                logger.error("core.data_manager.update_historical_data: %s not updated (interval=%s, lookback=%s): fetch_klines "
+                             "returned %s", pair, interval, lookback, "None" if df is None else "no candles")
+                continue
+            ok.append(pair)
         except Exception as exc:
-            logger.error("Failed to update %s: %s", pair, exc)
+            logger.error("core.data_manager.update_historical_data: %s not updated (interval=%s, lookback=%s): %s: %s",
+                         pair, interval, lookback, type(exc).__name__, exc)
     return ok
 
 
 def load_data_for_backtest(pair: str, interval: str = "5m", lookback: int = 1000) -> pd.DataFrame:
     venues.require_active(venues.CORE_DATA_VENUE, "backtest market data")
-    return add_indicators(fetch_klines(pair, interval, lookback))
+    df = fetch_klines(pair, interval, lookback)
+    if df is None or df.empty:
+        message = (f"core.data_manager.load_data_for_backtest: no candles for {pair} (interval={interval}, lookback={lookback}): "
+                   f"fetch_klines returned {'None' if df is None else 'an empty frame'}")
+        logger.error(message)
+        raise ValueError(message)
+    return add_indicators(df)

@@ -153,7 +153,13 @@ def _scan(bundle: str) -> Tuple[Dict[Tuple[str, str], Dict[str, str]], List[Dict
     pairs: Dict[Tuple[str, str], Dict[str, str]] = {}
     P: List[Dict[str, str]] = []
     has_manifest = has_partial = False
-    for d, dirs, files in os.walk(bundle, followlinks=False):
+
+    def unreadable(err: OSError) -> None:
+        # os.walk skips a folder it cannot list unless told otherwise; its symbol would then be missing without a word.
+        rel = os.path.relpath(err.filename or bundle, bundle).replace(os.sep, "/")
+        P.append(_p("UNREADABLE", f"the folder cannot be listed ({err.__class__.__name__}: {err.strerror or err})", rel))
+
+    for d, dirs, files in os.walk(bundle, onerror=unreadable, followlinks=False):
         rel_dir = os.path.relpath(d, bundle).replace(os.sep, "/")
         depth = 0 if rel_dir == "." else rel_dir.count("/") + 1
         for name in sorted(dirs):
@@ -387,9 +393,10 @@ def build(bundle: str, role: str, retrieved_by: str, retrieved_at: str, archive_
     if bad:
         return _out("build", bundle, now, status="REFUSED", exit_code=EXIT_REFUSED, problems=[bad])
     removed_partial = False
-    if not dry_run and os.path.lexists(os.path.join(bundle, PARTIAL_NAME)) and \
-            not _is_link(os.path.join(bundle, PARTIAL_NAME)):
-        os.unlink(os.path.join(bundle, PARTIAL_NAME))   # this tool's own leftover from an interrupted write
+    partial = os.path.join(bundle, PARTIAL_NAME)
+    # Only a regular file can be this tool's own leftover from an interrupted write; a link or folder is left for _scan.
+    if not dry_run and os.path.lexists(partial) and not _is_link(partial) and stat.S_ISREG(os.lstat(partial).st_mode):
+        os.unlink(partial)
         removed_partial = True
     ev = evaluate(bundle, role, retrieved_by, retrieved_at, archive_base_url, now)
     base = {"counts": ev["counts"], "symbols": ev["symbols"], "removed_stale_partial": removed_partial}

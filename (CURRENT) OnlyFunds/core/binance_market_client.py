@@ -241,13 +241,15 @@ class BinanceMarketClient:
         return [t for t in out if t["market"] in wanted]
 
     def get_ticker(self, market: str) -> Dict[str, Any]:
+        where = f"core.binance_market_client.get_ticker: /ticker/price: Binance sent no usable price for {market}"
         row = self._get("/ticker/price", {"symbol": market})
-        try:
-            last = row["price"]
-            if not math.isfinite(float(last)) or float(last) <= 0:
-                raise ValueError
-        except (KeyError, TypeError, ValueError) as exc:
-            raise BinanceMarketError(f"Binance sent no usable price for {market}") from exc
+        if not isinstance(row, dict):
+            raise BinanceMarketError(f"{where}: expected an object, got {describe_kind(row)}")
+        if row.get("symbol") != market:
+            raise BinanceMarketError(f"{where}: the reply is for symbol {str(row.get('symbol'))[:40]!r}")
+        last = row.get("price")
+        if _plain_number(last, where, "price") <= 0:
+            raise BinanceMarketError(f"{where}: price {str(last)[:40]} is not above zero")
         return {"market": market, "last": last}
 
     def get_quote(self, market: str) -> SimpleNamespace:
