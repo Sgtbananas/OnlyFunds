@@ -136,3 +136,16 @@ def test_a_split_file_runs_every_test_exactly_once_across_workers(tmp_path):
     w1, w2 = (sorted(n.rsplit(".", 1)[-1] for n in RG.read_junit(str(out / f"worker{i}.xml"))) for i in (1, 2))
     assert w1 == ["test_big::test_p[0]", "test_big::test_p[2]", "test_big::test_p[4]", "test_small::test_s"]
     assert w2 == ["test_big::test_p[1]", "test_big::test_p[3]"]
+
+
+def test_cap_threads_splits_cores_between_workers(monkeypatch):
+    monkeypatch.setattr(RG.os, "cpu_count", lambda: 16)
+    env = RG.cap_threads({}, 4)
+    assert all(env[name] == "2" for name in RG.THREAD_VARS)
+
+
+def test_cap_threads_keeps_caller_value_and_never_goes_below_one(monkeypatch):
+    monkeypatch.setattr(RG.os, "cpu_count", lambda: None)
+    env = RG.cap_threads({"OMP_NUM_THREADS": "8"}, 4)
+    assert env["OMP_NUM_THREADS"] == "8"
+    assert env["MKL_NUM_THREADS"] == "1"

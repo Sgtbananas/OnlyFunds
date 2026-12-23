@@ -58,6 +58,18 @@ GROUPS_FILE = os.path.join(HERE, "test_groups.json")
 MAX_WORKERS = 4
 SHARD_ENV = "OF2_TEST_SHARDS"
 PLUGIN = "tests.run_groups"          # imported from the worker's working folder (the app folder)
+# Numeric libraries (numpy/BLAS, LightGBM, torch, numexpr) each start one thread per core in every
+# pytest worker, so 4 workers asked for 4x the machine and pinned it at 100%. Cap each worker's
+# share; a value the caller already set is kept.
+THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+               "VECLIB_MAXIMUM_THREADS")
+
+
+def cap_threads(env: Dict[str, str], workers: int) -> Dict[str, str]:
+    per = str(max(1, (os.cpu_count() or 2) // (2 * max(1, workers))))
+    for name in THREAD_VARS:
+        env.setdefault(name, per)
+    return env
 
 
 # ---------------------------------------------------------------------------------------------- groups
@@ -223,7 +235,7 @@ def run(files: List[str], workers: int, out_dir: str, guard: Optional[Tuple[str,
         chunk_files, shards = worker_args(chunk)
         cmd = [sys.executable, "-B", "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider",
                "--basetemp", os.path.join(temp_root, f"w{i}"), "--junitxml", xml]
-        env = dict(os.environ)
+        env = cap_threads(dict(os.environ), workers)
         env.pop(SHARD_ENV, None)
         if shards:
             cmd += ["-p", PLUGIN]
@@ -303,8 +315,12 @@ def main(argv=None) -> int:
     if (a.guard is None) != (a.site is None):
         raise SystemExit("--guard and --site go together")
     out = a.out or tempfile.mkdtemp(prefix="of2_test_run_")
-    doc = run(select(a.group, groups, files), a.workers, out, (a.guard, a.site) if a.guard else None, a.extra,
-              seconds=groups["files"], split=not a.no_split)
+    chosen = select(a.group, groups, files)
+    expected = sum(groups["files"].get(f, 0) for f in chosen) / max(1, a.workers)
+    from suite_queue import Turn                    # one suite at a time on this machine; quick ones first
+    with Turn(f"{a.group} suite ({out})", expected, say=lambda text: print(text, flush=True)):
+        doc = run(chosen, a.workers, out, (a.guard, a.site) if a.guard else None, a.extra,
+                  seconds=groups["files"], split=not a.no_split)
     print(json.dumps({k: doc[k] for k in doc if k != "plan"}, indent=1))
     print(f"reports: {out}")
     return 0 if doc["ok"] else 1
