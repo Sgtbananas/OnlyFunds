@@ -10,6 +10,7 @@ Rules:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 from datetime import datetime, timedelta, timezone
@@ -21,6 +22,8 @@ import pandas as pd
 from core.monitoring import r_stats, read_jsonl, read_jsonl_dir
 from core.run_store import ImmutableError, write_once
 from core.monitoring import read_json
+
+logger = logging.getLogger(__name__)
 
 MIN_SAMPLE = 100
 PAPER_ACTIONS_REJECTED = ("REJECTED", "BLOCKED", "SKIP", "FILTERED", "DATA_GAP", "DATA_STALE", "BUY_FAILED")
@@ -100,12 +103,26 @@ def _ledger(dep: str) -> Dict[str, Any]:
     return read_json(p) if os.path.exists(p) else {}
 
 
+def _reason_counts(dec: List[Dict[str, Any]], match, limit: int) -> Dict[str, int]:
+    """Count decision reasons (missing/None reasons count as '') for decisions whose action matches."""
+    reasons = [str(x.get("reason") or "")[:limit] for x in dec if match(x.get("action"))]
+    return pd.Series(reasons, dtype=object).value_counts().to_dict() if reasons else {}
+
+
 def paper_section(dep: str, start: pd.Timestamp, end: pd.Timestamp) -> Dict[str, Any]:
     led = _ledger(dep)
     if not led:
         return {"note": "no paper ledger"}
-    decisions = read_jsonl(os.path.join(dep, "paper", "archive", "decisions.jsonl")) + led.get("decisions", [])
-    dec = within(decisions, "time", start, end)
+    decisions = read_jsonl(os.path.join(dep, "paper", "archive", "decisions.jsonl")) + list(led.get("decisions") or [])
+    valid, malformed = [], []
+    for x in decisions:
+        if isinstance(x, dict) and isinstance(x.get("action"), str) and x.get("action"):
+            valid.append(x)
+        else:
+            malformed.append(x)
+            logger.warning("forward_reports.paper_section: skipping malformed decision record in %s "
+                           "(not a dict or missing a non-empty string 'action'): %r", dep, x)
+    dec = within(valid, "time", start, end)
     trades = pd.DataFrame(led.get("trades", []))
     closed = trades[[start <= utc(t) < end for t in trades["exit_time"]]] if len(trades) else trades
     prices = led.get("last_prices", {})
@@ -125,10 +142,10 @@ def paper_section(dep: str, start: pd.Timestamp, end: pd.Timestamp) -> Dict[str,
            "decisions_in_period": d["action"].value_counts().to_dict() if len(d) else {},
            "accepted_signals": int(len(buys)),
            "rejected_signals": int(d["action"].isin(PAPER_ACTIONS_REJECTED).sum()) if len(d) else 0,
-           "rejection_reasons": d[d["action"].isin(PAPER_ACTIONS_REJECTED)]["reason"].str.slice(0, 100)
-           .value_counts().to_dict() if len(d) else {},
-           "risk_limit_events": d[d["action"] == "BLOCKED"]["reason"].str.slice(0, 80).value_counts().to_dict() if len(d) else {},
-           "kill_switch_or_halt_events": int((d["action"] == "HALT").sum()) if len(d) else 0}
+           "rejection_reasons": _reason_counts(dec, lambda a: a in PAPER_ACTIONS_REJECTED, 100),
+           "risk_limit_events": _reason_counts(dec, lambda a: a == "BLOCKED", 80),
+           "kill_switch_or_halt_events": int((d["action"] == "HALT").sum()) if len(d) else 0,
+           "malformed_decisions_skipped": len(malformed)}
     if len(buys) and "ask" in buys:
         s = (buys["price"] / buys["ask"] - 1).dropna()
         out["entry_slippage_vs_ask_bps_mean"] = float(s.mean() * 1e4) if len(s) else None
