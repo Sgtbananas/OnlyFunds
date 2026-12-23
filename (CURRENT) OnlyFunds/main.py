@@ -451,7 +451,12 @@ with tab_bt:
                 if m["by_regime"]:
                     st.caption("Results by market regime at entry:")
                     st.dataframe(pd.DataFrame(m["by_regime"]).T, use_container_width=True)
-                st.plotly_chart(dashboard.equity_chart(res.equity, f"{name} equity"), use_container_width=True)
+                try:
+                    eq_fig = dashboard.equity_chart(res.equity, f"{name} equity")
+                except ValueError as exc:  # the results below are still valid without the chart
+                    show_error(f"Equity chart for {name} cannot be drawn", exc)
+                else:
+                    st.plotly_chart(eq_fig, use_container_width=True)
                 if len(res.trades):
                     st.dataframe(res.trades.drop(columns=["id"]), use_container_width=True, height=260)
                 if res.open_position:
@@ -548,9 +553,15 @@ def render_paper(trader: PaperTrader) -> None:
         if eq_frame.empty:
             st.info("No equity history yet: the chart appears after the first completed paper step.")
         else:
-            st.plotly_chart(dashboard.equity_chart(eq_frame, "Paper equity"), use_container_width=True)
-            st.caption(f"{len(eq_frame)} equity point(s) from {eq_frame['time'].iloc[0]:%Y-%m-%d %H:%M} to "
-                       f"{eq_frame['time'].iloc[-1]:%Y-%m-%d %H:%M} UTC; lower panel is drawdown from the running peak.")
+            try:
+                eq_fig = dashboard.equity_chart(eq_frame, "Paper equity")
+            except ValueError as exc:
+                show_error("Paper equity chart cannot be drawn", exc)
+            else:
+                st.plotly_chart(eq_fig, use_container_width=True)
+                st.caption(f"{len(eq_frame)} equity point(s) from {eq_frame['time'].iloc[0]:%Y-%m-%d %H:%M} to "
+                           f"{eq_frame['time'].iloc[-1]:%Y-%m-%d %H:%M} UTC; lower panel is drawdown from the "
+                           "running peak.")
     st.markdown("**Open positions**")
     if led["positions"]:
         rows = []

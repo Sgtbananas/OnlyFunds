@@ -9,7 +9,7 @@ import requests
 from streamlit.testing.v1 import AppTest
 
 from core import coinex_client as cx
-from core import core_data
+from core import core_data, dashboard
 from tests.synthetic import synthetic_ohlcv
 
 APP = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "main.py")
@@ -140,6 +140,42 @@ def test_backtest_from_ui(app_env):
     assert not at.error, [e.value for e in at.error]
     assert any(m.label == "Win rate" for m in at.metric)
     assert os.path.exists(os.path.join(app_env, "state", "backtest_results.json"))
+
+
+def _break_equity_chart(monkeypatch):
+    """Give the real chart builder a bad time, as a damaged equity record would."""
+    real = dashboard.equity_chart
+
+    def broken(equity, *args, **kwargs):
+        equity = equity.assign(time=["not-a-timestamp"] + [str(t) for t in equity["time"].iloc[1:]])
+        return real(equity, *args, **kwargs)
+
+    monkeypatch.setattr(dashboard, "equity_chart", broken)
+
+
+def test_backtest_chart_failure_is_shown_and_logged_and_results_kept(app_env, monkeypatch, caplog):
+    _break_equity_chart(monkeypatch)
+    at = run_app()
+    button(at, "▶ Run backtest").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert [e.value for e in at.error if "Equity chart for BTCUSDT cannot be drawn" in e.value
+            and "rows [0]" in e.value], [e.value for e in at.error]
+    assert not any("Backtest failed" in e.value for e in at.error)
+    assert "Equity chart for BTCUSDT cannot be drawn" in caplog.text
+    assert any(m.value == "### Summary" for m in at.markdown)
+    with open(os.path.join(app_env, "state", "backtest_results.json"), encoding="utf-8") as f:
+        assert [r["pair"] for r in json.load(f)["results"]] == ["BTCUSDT"]
+
+
+def test_paper_chart_failure_is_shown_and_logged_and_tab_still_renders(app_env, monkeypatch, caplog):
+    _break_equity_chart(monkeypatch)
+    at = run_app()
+    button(at, "▶ Run one step now").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert [e.value for e in at.error if "Paper equity chart cannot be drawn" in e.value
+            and "rows [0]" in e.value], [e.value for e in at.error]
+    assert "Paper equity chart cannot be drawn" in caplog.text
+    assert any(m.value == "**Open positions**" for m in at.markdown)
 
 
 def test_paper_step_from_ui(app_env):

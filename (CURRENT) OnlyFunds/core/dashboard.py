@@ -94,14 +94,32 @@ def paper_equity_frame(history) -> pd.DataFrame:
     return df[cols]
 
 
+def _equity_times(times: pd.Series) -> pd.Series:
+    """``times`` as UTC timestamps. Raises ValueError naming the column and rows (by position) that
+    are missing or unparseable: plotly would drop those points from the chart without saying so."""
+    # format="mixed" parses each value on its own; otherwise valid times unlike the first one become NaT.
+    x = pd.to_datetime(times, errors="coerce", utc=True, format="mixed")
+    bad = [i for i, is_bad in enumerate(x.isna()) if is_bad]
+    if bad:
+        raise ValueError(f"equity_chart: {len(bad)} of {len(times)} value(s) in column {times.name!r} are missing or "
+                         f"not a parseable timestamp: rows {bad[:20]}{' ...' if len(bad) > 20 else ''}, "
+                         f"first bad value {times.iloc[bad[0]]!r}")
+    return x
+
+
 def equity_chart(equity: pd.DataFrame, title: str = "Equity", x_col: str = "time") -> go.Figure:
-    """Equity and running peak; also a drawdown panel when ``equity`` has a ``drawdown_pct`` column."""
+    """Equity and running peak; also a drawdown panel when ``equity`` has a ``drawdown_pct`` column.
+
+    Raises ValueError when ``equity`` is not a DataFrame or ``x_col`` holds a missing or unparseable time.
+    """
+    if not isinstance(equity, pd.DataFrame):
+        raise ValueError(f"equity_chart: equity must be a DataFrame, got {type(equity).__name__}")
     with_dd = "drawdown_pct" in equity.columns
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3], vertical_spacing=0.05) \
         if with_dd else go.Figure()
     pos = dict(row=1, col=1) if with_dd else {}
     if len(equity):
-        x = pd.to_datetime(equity[x_col], errors="coerce") if x_col in equity else equity.index
+        x = _equity_times(equity[x_col]) if x_col in equity else equity.index
         fig.add_trace(go.Scatter(x=x, y=equity["equity"], name="equity", line=dict(color="#2980b9")), **pos)
         peak = equity["equity"].cummax()
         fig.add_trace(go.Scatter(x=x, y=peak, name="peak", line=dict(color="gray", width=0.8, dash="dot")), **pos)

@@ -101,3 +101,43 @@ def test_equity_chart_without_drawdown_column_unchanged():
 
 def test_equity_chart_empty_frame_has_no_traces():
     assert len(dashboard.equity_chart(dashboard.paper_equity_frame([])).data) == 0
+
+
+@pytest.mark.parametrize("bad", [None, [], {"time": ["2026-01-01"], "equity": [1.0]}])
+def test_equity_chart_rejects_non_dataframe(bad):
+    with pytest.raises(ValueError, match=rf"equity_chart: equity must be a DataFrame, got {type(bad).__name__}"):
+        dashboard.equity_chart(bad)
+
+
+@pytest.mark.parametrize("bad_time", ["not-a-timestamp", "", None, pd.NaT])
+def test_equity_chart_bad_time_raises_instead_of_dropping_the_point(bad_time):
+    df = pd.DataFrame({"time": ["2026-01-01", bad_time], "equity": [100.0, 105.0]})
+    with pytest.raises(ValueError, match=r"equity_chart: 1 of 2 value\(s\) in column 'time' .*rows \[1\]"):
+        dashboard.equity_chart(df)
+
+
+def test_equity_chart_bad_time_names_custom_column_and_position_not_index():
+    df = pd.DataFrame({"when": ["x", "2026-01-01", "y"], "equity": [1.0, 2.0, 3.0]}, index=[7, 8, 9])
+    with pytest.raises(ValueError, match=r"2 of 3 value\(s\) in column 'when' .*rows \[0, 2\], first bad value 'x'"):
+        dashboard.equity_chart(df, x_col="when")
+
+
+def test_equity_chart_long_bad_row_list_is_shortened():
+    df = pd.DataFrame({"time": ["x"] * 25, "equity": [1.0] * 25})
+    with pytest.raises(ValueError, match=r"25 of 25 .*18, 19\] \.\.\."):
+        dashboard.equity_chart(df)
+
+
+def test_equity_chart_plots_every_valid_time_in_mixed_formats():
+    df = pd.DataFrame({"time": ["2026-01-01", "2026-01-02 03:04:05", "2026-01-03T00:00:00.5+00:00",
+                                "2026-01-04T01:00:00+01:00"], "equity": [1.0, 2.0, 3.0, 4.0]})
+    fig = dashboard.equity_chart(df)
+    want = [pd.Timestamp(t, tz="UTC") for t in ("2026-01-01", "2026-01-02 03:04:05", "2026-01-03 00:00:00.5",
+                                               "2026-01-04")]
+    for trace in fig.data:
+        assert list(pd.to_datetime(list(trace.x), utc=True)) == want
+
+
+def test_equity_chart_without_time_column_uses_the_index():
+    fig = dashboard.equity_chart(pd.DataFrame({"equity": [1.0, 2.0]}, index=[5, 6]))
+    assert list(fig.data[0].x) == [5, 6]
