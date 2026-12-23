@@ -241,3 +241,68 @@ def test_monitor_keeps_categories_separate(tmp_path):
     assert sh["resolved"] > 0 and "by_rejection" in sh and "by_strategy" in sh
     fp = monitoring.forward_paper(str(tmp_path))
     assert fp["overall"]["trades"] == 0 and "REJECTED" in fp["decisions"]
+
+
+# ---------------------------------------------------------------- entry gate uses the current candle's regime
+def _two_strategy_selector():
+    a = Approval("trend_following", "fixed", None, "p", "rA", 0.2, 500, regimes=["range"], min_regime_confidence=0.0)
+    b = Approval("mean_reversion", "fixed", None, "p", "rB", 0.2, 500, regimes=["strong_up"], min_regime_confidence=0.0)
+    return StrategySelector([a, b])
+
+
+def _gate_df(last_ms):
+    return pd.DataFrame({"created_at": [last_ms - 1000, last_ms], "Close": [1.0, 1.0]})
+
+
+REG_A = {"label": "range", "trend": "range", "confidence": 0.9}      # approves trend_following only
+REG_B = {"label": "strong_up", "trend": "strong_up", "confidence": 0.9}  # approves mean_reversion only
+
+
+def test_gate_recomputes_regime_when_cache_is_from_an_older_candle(tmp_path, monkeypatch):
+    eng = engine(tmp_path, FakeLive(), selector=_two_strategy_selector())
+    eng._regime["BTCUSDT"] = (1000, dict(REG_A))
+    calls = []
+
+    def fake_detect(df, params):
+        calls.append(int(df["created_at"].iloc[-1]))
+        return pd.DataFrame([REG_B])
+    monkeypatch.setattr("core.forward.detect", fake_detect)
+    df = _gate_df(2000)
+    ok_b, why_b = eng._gate("BTCUSDT", pd.Series({"strategy": "mean_reversion"}), df)
+    ok_a, why_a = eng._gate("BTCUSDT", pd.Series({"strategy": "trend_following"}), df)
+    assert ok_b is True, why_b
+    assert ok_a is False and "mean_reversion" in why_a
+    assert calls == [2000]                                   # recomputed once, then cached for candle 2000
+    assert eng._regime["BTCUSDT"][0] == 2000
+
+
+def test_gate_reuses_cache_for_the_same_candle(tmp_path, monkeypatch):
+    eng = engine(tmp_path, FakeLive(), selector=_two_strategy_selector())
+    eng._regime["BTCUSDT"] = (2000, dict(REG_A))
+    monkeypatch.setattr("core.forward.detect",
+                        lambda df, params: (_ for _ in ()).throw(AssertionError("detect must not run")))
+    ok, why = eng._gate("BTCUSDT", pd.Series({"strategy": "trend_following"}), _gate_df(2000))
+    assert ok is True, why
+
+
+@pytest.mark.parametrize("df, cond", [(None, "df is None"),
+                                      (pd.DataFrame(), "df is empty"),
+                                      (pd.DataFrame({"Close": [1.0]}), "no 'created_at' column")])
+def test_gate_blocks_and_logs_on_missing_candles(tmp_path, monkeypatch, caplog, df, cond):
+    eng = engine(tmp_path, FakeLive(), selector=_two_strategy_selector())
+    monkeypatch.setattr("core.forward.detect",
+                        lambda d, params: (_ for _ in ()).throw(AssertionError("detect must not run")))
+    with caplog.at_level("WARNING", logger="core.forward"):
+        ok, why = eng._gate("BTCUSDT", pd.Series({"strategy": "trend_following"}), df)
+    assert ok is False
+    assert "_gate" in why and "BTCUSDT" in why and cond in why
+    assert any(cond in r.getMessage() for r in caplog.records)
+
+
+def test_observe_stores_candle_time_with_regime(tmp_path):
+    live = FakeLive()
+    eng = engine(tmp_path, live)
+    eng.step()
+    ms, reg = eng._regime["SYN"]
+    assert ms == int(live.completed_klines("SYN")["created_at"].iloc[-1])
+    assert isinstance(reg, dict) and "trend" in reg

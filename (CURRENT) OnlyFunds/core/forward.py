@@ -131,7 +131,9 @@ class ForwardPaperEngine:
         self.state = read_json(self.state_path) if os.path.exists(self.state_path) \
             else {"last_observed_ms": {}, "steps": 0, "errors": 0}
         self._sync_observed_from_disk()
-        self._regime: Dict[str, Dict[str, Any]] = {}
+        # pair -> (created_at ms of the candle it was detected on, regime dict); the gate reuses it only for
+        # that same candle, so a failed observation or a newer candle never gates entries on an old regime
+        self._regime: Dict[str, tuple] = {}
         self.trader = PaperTrader(settings, os.path.join(state_dir, "paper"),
                                   data_fn=lambda p, iv, n: self.live.completed_klines(p, iv, n),
                                   quote_fn=self.live.quote,
@@ -160,7 +162,20 @@ class ForwardPaperEngine:
 
     # --- gate used by the PaperTrader before any entry
     def _gate(self, pair: str, last: pd.Series, df: pd.DataFrame):
-        reg = self._regime.get(pair) or detect(df, self.regime_params).iloc[-1].to_dict()
+        if df is None or not isinstance(df, pd.DataFrame) or df.empty or "created_at" not in df.columns:
+            cond = ("no candles (df is None)" if df is None else
+                    f"candles are not a DataFrame ({type(df).__name__})" if not isinstance(df, pd.DataFrame) else
+                    "no candles (df is empty)" if df.empty else "candles have no 'created_at' column")
+            reason = f"ForwardPaperEngine._gate: entry blocked for {pair}: {cond}"
+            logger.warning(reason)
+            return False, reason
+        last_ms = int(df["created_at"].iloc[-1])
+        cached = self._regime.get(pair)
+        if cached is not None and cached[0] == last_ms:
+            reg = cached[1]
+        else:
+            reg = detect(df, self.regime_params).iloc[-1].to_dict()
+            self._regime[pair] = (last_ms, reg)
         sel = self.selector.select(reg)
         if sel.strategy is None:
             return False, sel.reason
@@ -176,7 +191,7 @@ class ForwardPaperEngine:
         if self.state["last_observed_ms"].get(pair) == last_ms:
             return None
         reg = detect(df, self.regime_params).iloc[-1].to_dict()
-        self._regime[pair] = reg
+        self._regime[pair] = (last_ms, reg)
         sel = self.selector.select(reg)
         signals = {}
         for strat in STRATEGY_NAMES:
