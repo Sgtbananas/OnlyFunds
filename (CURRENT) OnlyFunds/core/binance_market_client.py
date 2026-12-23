@@ -254,14 +254,21 @@ class BinanceMarketClient:
 
     def get_quote(self, market: str) -> SimpleNamespace:
         """Best bid, best ask and the size quoted at the ask. A missing or crossed book is refused."""
+        where = f"core.binance_market_client.get_quote: /depth {market}"
         book = self._get("/depth", {"symbol": market, "limit": 5})
-        try:
-            bid = float(book["bids"][0][0])
-            ask, ask_qty = float(book["asks"][0][0]), float(book["asks"][0][1])
-        except (KeyError, IndexError, TypeError, ValueError) as exc:
-            raise BinanceMarketError(f"Binance has no two-sided quote for {market}") from exc
-        if not all(math.isfinite(x) for x in (bid, ask, ask_qty)) or not 0 < bid < ask or ask_qty <= 0:
-            raise BinanceMarketError(f"Binance quote for {market} is invalid")
+        if not isinstance(book, dict):
+            raise BinanceMarketError(f"{where}: Binance has no two-sided quote: expected an object, got {describe_kind(book)}")
+        levels = {}
+        for side in ("bids", "asks"):
+            rows = book.get(side)
+            if not isinstance(rows, list) or not rows or not isinstance(rows[0], list) or len(rows[0]) < 2:
+                raise BinanceMarketError(f"{where}: Binance has no two-sided quote: best {side[:-1]} is not a "
+                                         f"[price, size] list ({describe_kind(rows[0] if isinstance(rows, list) and rows else rows)})")
+            levels[side] = (_plain_number(rows[0][0], where, f"best {side[:-1]} price"),
+                            _plain_number(rows[0][1], where, f"best {side[:-1]} size"))
+        (bid, bid_qty), (ask, ask_qty) = levels["bids"], levels["asks"]
+        if not 0 < bid < ask or bid_qty <= 0 or ask_qty <= 0:
+            raise BinanceMarketError(f"{where}: Binance quote is invalid: bid {bid} x {bid_qty}, ask {ask} x {ask_qty}")
         return SimpleNamespace(bid=bid, ask=ask, max_buy_qty=ask_qty)
 
     def get_klines(self, market: str, interval: str = "5m", limit: int = 500, drop_unclosed: bool = True,

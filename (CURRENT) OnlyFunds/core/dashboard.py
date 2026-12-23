@@ -5,6 +5,7 @@ import logging
 import math
 from typing import Optional
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -48,10 +49,10 @@ def price_chart(sig: pd.DataFrame, pair: str, trades: Optional[pd.DataFrame] = N
             fig.add_trace(go.Scatter(x=_x(e), y=e["Low"] * 0.998, mode="markers", name="entry signal",
                                      marker=dict(symbol="triangle-up", size=8, color=UP)), 1, 1)
     if trades is not None and len(trades):
-        fig.add_trace(go.Scatter(x=pd.to_datetime(trades["entry_time"]), y=trades["entry_price"], mode="markers",
+        fig.add_trace(go.Scatter(x=_equity_times(trades["entry_time"], "price_chart"), y=trades["entry_price"], mode="markers",
                                  name="buy", marker=dict(symbol="circle", size=9, color="#2ecc71",
                                                          line=dict(width=1, color="black"))), 1, 1)
-        fig.add_trace(go.Scatter(x=pd.to_datetime(trades["exit_time"]), y=trades["exit_price"], mode="markers",
+        fig.add_trace(go.Scatter(x=_equity_times(trades["exit_time"], "price_chart"), y=trades["exit_price"], mode="markers",
                                  name="sell", text=trades["exit_reason"],
                                  marker=dict(symbol="x", size=9, color="#e74c3c")), 1, 1)
     if has_data:
@@ -110,17 +111,31 @@ def paper_equity_frame(history) -> pd.DataFrame:
     return df[cols]
 
 
-def _equity_times(times: pd.Series) -> pd.Series:
+def _equity_times(times: pd.Series, chart: str = "equity_chart") -> pd.Series:
     """``times`` as UTC timestamps. Raises ValueError naming the column and rows (by position) that
     are missing or unparseable: plotly would drop those points from the chart without saying so."""
     # format="mixed" parses each value on its own; otherwise valid times unlike the first one become NaT.
     x = pd.to_datetime(times, errors="coerce", utc=True, format="mixed")
     bad = [i for i, is_bad in enumerate(x.isna()) if is_bad]
     if bad:
-        raise ValueError(f"equity_chart: {len(bad)} of {len(times)} value(s) in column {times.name!r} are missing or "
+        raise ValueError(f"{chart}: {len(bad)} of {len(times)} value(s) in column {times.name!r} are missing or "
                          f"not a parseable timestamp: rows {bad[:20]}{' ...' if len(bad) > 20 else ''}, "
                          f"first bad value {times.iloc[bad[0]]!r}")
     return x
+
+
+def _finite_numbers(frame: pd.DataFrame, col: str) -> None:
+    """Raises ValueError naming ``col`` and the rows (by position) that are missing, not numeric or not finite:
+    cummax skips NaN and plotly drops it without a word."""
+    if col not in frame.columns:
+        raise ValueError(f"equity_chart: column {col!r} is missing; columns {list(frame.columns)}")
+    values = frame[col]
+    numbers = pd.to_numeric(values.where(~values.map(lambda v: isinstance(v, bool))), errors="coerce").astype("float64")
+    bad = [i for i, ok in enumerate(np.isfinite(numbers.to_numpy())) if not ok]
+    if bad:
+        raise ValueError(f"equity_chart: {len(bad)} of {len(values)} value(s) in column {col!r} are missing, not numeric "
+                         f"or not finite: rows {bad[:20]}{' ...' if len(bad) > 20 else ''}, first bad value "
+                         f"{values.iloc[bad[0]]!r}")
 
 
 def equity_chart(equity: pd.DataFrame, title: str = "Equity", x_col: str = "time") -> go.Figure:
@@ -134,8 +149,14 @@ def equity_chart(equity: pd.DataFrame, title: str = "Equity", x_col: str = "time
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3], vertical_spacing=0.05) \
         if with_dd else go.Figure()
     pos = dict(row=1, col=1) if with_dd else {}
-    if len(equity):
+    if not len(equity):
+        logger.warning("core.dashboard.equity_chart: no equity rows for %s (columns %s)", title, list(equity.columns))
+        fig.add_annotation(text="No data", xref="paper", yref="paper", x=0.5, y=0.5, showarrow=False)
+    else:
+        # Without x_col the index is the x axis, as before (a backtest's bar numbers are a valid axis).
         x = _equity_times(equity[x_col]) if x_col in equity else equity.index
+        for col in ("equity", "drawdown_pct") if with_dd else ("equity",):
+            _finite_numbers(equity, col)
         fig.add_trace(go.Scatter(x=x, y=equity["equity"], name="equity", line=dict(color="#2980b9")), **pos)
         peak = equity["equity"].cummax()
         fig.add_trace(go.Scatter(x=x, y=peak, name="peak", line=dict(color="gray", width=0.8, dash="dot")), **pos)

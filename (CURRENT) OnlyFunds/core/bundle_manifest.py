@@ -118,18 +118,26 @@ def _within(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
+class _UnsafeFile(ValueError):
+    """A link or a non-regular file where a regular file is expected."""
+
+
+class _TooLarge(ValueError):
+    """A file over its size limit."""
+
+
 def _read_regular(path: str, limit: int) -> bytes:
     if _is_link(path):
-        raise ValueError("is a link")
+        raise _UnsafeFile("is a link")
     st = os.lstat(path)
     if not stat.S_ISREG(st.st_mode):
-        raise ValueError("is not a regular file")
+        raise _UnsafeFile("is not a regular file")
     if st.st_size > limit:
-        raise ValueError(f"is larger than {limit} bytes")
+        raise _TooLarge(f"is larger than {limit} bytes")
     with open(path, "rb") as f:
         data = f.read(limit + 1)
     if len(data) > limit:
-        raise ValueError(f"is larger than {limit} bytes")
+        raise _TooLarge(f"is larger than {limit} bytes")
     return data
 
 
@@ -310,13 +318,19 @@ def evaluate(bundle: str, role: str, retrieved_by: str, retrieved_at: str, archi
         if role in IMPORTABLE_ROLES and r != role:
             P.append(_p("ROLE_LEAKAGE", f"{day_s} belongs to {r}, not to this bundle's {role}", a))
             continue
-        try:
-            zdata = _read_regular(os.path.join(bundle, *a.split("/")), MAX_ARCHIVE_BYTES)
-            cdata = _read_regular(os.path.join(bundle, *c.split("/")), MAX_CHECKSUM_BYTES)
-        except (OSError, ValueError) as e:
-            P.append(_p("UNSAFE_PATH" if "link" in str(e) or "regular" in str(e) else "FILE_TOO_LARGE",
-                        f"cannot read: {e}", a))
+        data = {}
+        for rel, limit in ((a, MAX_ARCHIVE_BYTES), (c, MAX_CHECKSUM_BYTES)):   # each file reports its own path
+            try:
+                data[rel] = _read_regular(os.path.join(bundle, *rel.split("/")), limit)
+            except _UnsafeFile as e:
+                P.append(_p("UNSAFE_PATH", f"cannot read: {e}", rel))
+            except _TooLarge as e:
+                P.append(_p("FILE_TOO_LARGE", f"cannot read: {e}", rel))
+            except (OSError, ValueError) as e:
+                P.append(_p("UNREADABLE", f"cannot read ({e.__class__.__name__}: {e})", rel))
+        if len(data) < 2:
             continue
+        zdata, cdata = data[a], data[c]
         zsha = hashlib.sha256(zdata).hexdigest()
         cp = _check_checksum(cdata, a.split("/")[-1], zsha, c) + _check_zip(zdata, f"{sym}-1d-{day_s}.csv", a)
         if cp:
