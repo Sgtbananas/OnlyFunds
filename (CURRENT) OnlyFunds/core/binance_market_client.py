@@ -113,16 +113,39 @@ def _decimals(step: Any) -> int:
     return max(0, -value.normalize().as_tuple().exponent)
 
 
-def _market_row(row: Dict[str, Any]):
+def _plain_text(value: Any, where: str, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise BinanceMarketError(f"{where}: {field} is not a non-empty string ({type(value).__name__})")
+    return value
+
+
+def _market_row(row: Dict[str, Any], where: str = "market row"):
+    """One checked /exchangeInfo symbol row as (MarketInfo, minimum notional); anything unusable raises."""
+    if not isinstance(row, dict):
+        raise BinanceMarketError(f"{where}: expected an object, got {type(row).__name__}")
+    name = _plain_text(row.get("symbol"), where, "symbol")
+    where = f"{where} ({name[:40]})"
+    base = _plain_text(row.get("baseAsset"), where, "baseAsset")
+    quote = _plain_text(row.get("quoteAsset"), where, "quoteAsset")
     filters = {f.get("filterType"): f for f in row.get("filters", [])}
     lot, price = filters["LOT_SIZE"], filters["PRICE_FILTER"]
     notional = filters.get("NOTIONAL") or filters.get("MIN_NOTIONAL") or {}
+    min_qty = _plain_number(lot.get("minQty"), where, "minQty")
+    if min_qty < 0:
+        raise BinanceMarketError(f"{where}: minQty {str(lot.get('minQty'))[:40]} is negative")
+    raw_notional = notional.get("minNotional")
+    if raw_notional is None or raw_notional == "":
+        minimum = DEFAULT_MIN_NOTIONAL
+    else:
+        minimum = _plain_number(raw_notional, where, "minNotional")
+        if minimum < 0:
+            raise BinanceMarketError(f"{where}: minNotional {str(raw_notional)[:40]} is negative")
     is_open = row.get("status") == "TRADING" and bool(row.get("isSpotTradingAllowed", True))
-    info = MarketInfo(market=str(row["symbol"]), base_ccy=str(row["baseAsset"]), quote_ccy=str(row["quoteAsset"]),
+    info = MarketInfo(market=name, base_ccy=base, quote_ccy=quote,
                       base_precision=_decimals(lot["stepSize"]), quote_precision=_decimals(price["tickSize"]),
-                      min_amount=float(lot["minQty"]), maker_fee_rate=ASSUMED_FEE_RATE, taker_fee_rate=ASSUMED_FEE_RATE,
+                      min_amount=min_qty, maker_fee_rate=ASSUMED_FEE_RATE, taker_fee_rate=ASSUMED_FEE_RATE,
                       status="online" if is_open else "paused", api_trading=is_open)
-    return info, float(notional.get("minNotional") or DEFAULT_MIN_NOTIONAL)
+    return info, minimum
 
 
 class BinanceMarketClient:
@@ -159,16 +182,23 @@ class BinanceMarketClient:
             rows = doc.get("symbols") if isinstance(doc, dict) else None
             if not isinstance(rows, list):
                 raise BinanceMarketError("Binance market list has an unexpected shape")
-            markets, minimums, skipped = {}, {}, 0
-            for row in rows:
+            markets, minimums, problems = {}, {}, []
+            for i, row in enumerate(rows):
                 try:
-                    info, minimum = _market_row(row)
-                except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
-                    skipped += 1
+                    info, minimum = _market_row(row, f"row {i}")
+                except BinanceMarketError as exc:
+                    problems.append(str(exc))
+                    continue
+                except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
+                    name = row.get("symbol") if isinstance(row, dict) else None
+                    problems.append(f"row {i} ({str(name)[:40]}): {type(exc).__name__} {str(exc)[:80]}")
                     continue
                 markets[info.market], minimums[info.market] = info, minimum
-            if skipped:
-                logger.warning("Binance market list: skipped %s unusable row(s)", skipped)
+            if problems:
+                more = len(problems) - MAX_LOGGED_ROWS
+                logger.warning("core.binance_market_client.get_markets: /exchangeInfo left out %s of %s row(s) as "
+                               "unusable: %s%s", len(problems), len(rows), "; ".join(problems[:MAX_LOGGED_ROWS]),
+                               f"; and {more} more" if more > 0 else "")
             if not markets:
                 raise BinanceMarketError("Binance returned no markets")
             self._markets, self._min_notional, self._markets_ts = markets, minimums, time.time()

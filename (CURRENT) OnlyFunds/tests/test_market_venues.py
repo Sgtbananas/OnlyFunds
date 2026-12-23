@@ -151,6 +151,67 @@ def test_binance_markets_use_real_lot_precision_and_minimums():
     assert client.minimum_notional(["BTCUSDT"]) == 5.0 and client.minimum_notional(["BTCUSDT", "ETHUSDT"]) == 7.0
 
 
+def _with(row, **changes):
+    """A copy of a symbol row with top-level fields or LOT_SIZE/NOTIONAL filter fields replaced."""
+    row = json.loads(json.dumps(row))
+    for key, value in changes.items():
+        if key in ("minQty", "minNotional"):
+            for f in row["filters"]:
+                if key in f:
+                    f[key] = value
+        else:
+            row[key] = value
+    return row
+
+
+def test_binance_unusable_market_rows_are_left_out_and_logged_by_name_and_reason(caplog):
+    bad = [_with(symbol("NQTYUSDT"), minQty="NaN"), _with(symbol("NNOTUSDT"), minNotional="NaN"),
+           _with(symbol("INOTUSDT"), minNotional="inf"), _with(symbol("NEGUSDT"), minQty="-1"),
+           _with(symbol("NONEUSDT"), symbol=None), _with(symbol("EMPTYUSDT"), baseAsset=""),
+           _with(symbol("BOOLUSDT"), minNotional=True)]
+    client = B.BinanceMarketClient(Session({"symbols": [symbol()] + bad}))
+    markets = client.get_markets()
+    assert list(markets) == ["BTCUSDT"] and markets["BTCUSDT"].base_ccy == "BTC"
+    assert "None" not in markets
+    [record] = caplog.records
+    text = record.getMessage()
+    assert f"left out {len(bad)} of {len(bad) + 1} row(s)" in text
+    for part in ("NQTYUSDT): minQty is not a plain decimal", "NNOTUSDT): minNotional is not a plain decimal",
+                 "INOTUSDT): minNotional is not a plain decimal", "NEGUSDT): minQty -1 is negative",
+                 "row 5: symbol is not a non-empty string (NoneType)", "EMPTYUSDT): baseAsset is not a non-empty string",
+                 "BOOLUSDT): minNotional is bool"):
+        assert part in text
+    minimum = client.minimum_notional()
+    assert minimum == 5.0
+
+
+def test_binance_market_row_rejects_non_finite_numbers_directly():
+    for changes in ({"minQty": "NaN"}, {"minNotional": "NaN"}, {"minNotional": 1e400}, {"minNotional": "-5"},
+                    {"symbol": None}, {"quoteAsset": "  "}, {"baseAsset": 7}):
+        with pytest.raises(B.BinanceMarketError):
+            B._market_row(_with(symbol(), **changes))
+    with pytest.raises(B.BinanceMarketError, match="expected an object, got list"):
+        B._market_row([])
+
+
+def test_binance_zero_minimum_is_kept_and_only_a_missing_minimum_uses_the_default():
+    info, minimum = B._market_row(_with(symbol(), minNotional=0))
+    assert minimum == 0.0 and info.min_amount == 0.00001
+    assert B._market_row(_with(symbol(), minNotional="0"))[1] == 0.0
+    assert B._market_row(_with(symbol(), minNotional=""))[1] == B.DEFAULT_MIN_NOTIONAL
+    assert B._market_row(_with(symbol(), minNotional=None))[1] == B.DEFAULT_MIN_NOTIONAL
+    row = symbol()
+    row["filters"] = [f for f in row["filters"] if f["filterType"] != "NOTIONAL"]
+    assert B._market_row(row)[1] == B.DEFAULT_MIN_NOTIONAL
+
+
+def test_binance_market_list_with_only_unusable_rows_is_refused(caplog):
+    client = B.BinanceMarketClient(Session({"symbols": [_with(symbol(), minQty="NaN")]}))
+    with pytest.raises(B.BinanceMarketError, match="no markets"):
+        client.get_markets()
+    assert "minQty is not a plain decimal" in caplog.text
+
+
 def test_binance_candles_drop_the_unfinished_candle():
     rows = [[START + i * DAY, "10", "12", "9", "11", "5", START + (i + 1) * DAY - 1, "55"] for i in range(3)]
     client = B.BinanceMarketClient(Session(rows))
