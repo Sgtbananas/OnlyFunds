@@ -29,17 +29,45 @@ DEFAULT_GRID: Dict[str, List[Any]] = {
 }
 
 
+_DICT_PARAM_ROOTS = ("indicator_params", "signal_params")
+
+
+def _reject_key(key: Any, val: Any, condition: str) -> None:
+    msg = f"autotune._apply: parameter key {key!r} (value {val!r}) rejected: {condition}"
+    logger.error(msg)
+    raise ValueError(msg)
+
+
 def _apply(cfg: BacktestConfig, params: Dict[str, Any]) -> BacktestConfig:
+    """Return a deep copy of ``cfg`` with dotted ``params`` applied.
+
+    Unknown attributes and malformed keys raise ValueError instead of silently
+    attaching an unused attribute (which would make every grid point identical).
+    """
     c = copy.deepcopy(cfg)
     for key, val in params.items():
-        obj = c
+        if not isinstance(key, str) or not key:
+            _reject_key(key, val, "key must be a non-empty string")
         parts = key.split(".")
-        for p in parts[:-1]:
+        if any(not p for p in parts):
+            _reject_key(key, val, "key has an empty dot-separated part")
+        if parts[0] in _DICT_PARAM_ROOTS:
+            if len(parts) != 2:
+                _reject_key(key, val, f"{parts[0]} keys must be exactly '{parts[0]}.<name>'")
+            target = getattr(c, parts[0], None)
+            if not isinstance(target, dict):
+                _reject_key(key, val, f"config.{parts[0]} is {type(target).__name__}, not a dict")
+            target[parts[1]] = val
+            continue
+        obj = c
+        for depth, p in enumerate(parts[:-1]):
+            if not hasattr(obj, p):
+                _reject_key(key, val, f"{type(obj).__name__} has no attribute {p!r} "
+                                      f"(path {'.'.join(parts[:depth + 1])!r})")
             obj = getattr(obj, p)
-        if parts[0] in ("indicator_params", "signal_params"):
-            getattr(c, parts[0])[parts[1]] = val
-        else:
-            setattr(obj, parts[-1], val)
+        if not hasattr(obj, parts[-1]):
+            _reject_key(key, val, f"{type(obj).__name__} has no attribute {parts[-1]!r}")
+        setattr(obj, parts[-1], val)
     return c
 
 
