@@ -12,12 +12,15 @@ Otherwise ML stays disabled; the simpler rule-based system is preferred.
 """
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
 from core import validation as V
+
+log = logging.getLogger(__name__)
 
 DEFAULT_RULES = {
     "min_trades": 100,               # pooled trades in the VAL period
@@ -84,6 +87,22 @@ def _risk_adjusted(p: Dict[str, Any]) -> float:
     return float((c["net_return_pct"] / dd).mean())
 
 
+def _drawdown_value(p: Dict[str, Any], side: str) -> Tuple[Optional[float], Optional[str]]:
+    """Read ``worst_max_dd_pct`` from a pooled result. Returns (value, None) or (None, problem text)."""
+    if "worst_max_dd_pct" not in p:
+        return None, f"{side} worst_max_dd_pct is missing"
+    raw = p["worst_max_dd_pct"]
+    if raw is None:
+        return None, f"{side} worst_max_dd_pct is None"
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None, f"{side} worst_max_dd_pct is not a number: {raw!r}"
+    if not np.isfinite(value):
+        return None, f"{side} worst_max_dd_pct is not finite: {raw!r}"
+    return value, None
+
+
 def ml_promotion(base: Dict[str, Any], ml: Dict[str, Any], base_r: np.ndarray, ml_r: np.ndarray,
                  model_report: Dict[str, Any], ml_eligibility: Dict[str, Any],
                  rules: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -102,8 +121,14 @@ def ml_promotion(base: Dict[str, Any], ml: Dict[str, Any], base_r: np.ndarray, m
     ra_ml, ra_base = _risk_adjusted(ml), _risk_adjusted(base)
     if not (ra_ml >= ra_base):
         reasons.append(f"risk-adjusted return not better (ML {ra_ml:.3f} vs base {ra_base:.3f})")
-    if not (ml.get("worst_max_dd_pct", np.inf) <= base.get("worst_max_dd_pct", -np.inf)):
-        reasons.append(f"worse drawdown (ML {ml.get('worst_max_dd_pct'):.2f}% vs base {base.get('worst_max_dd_pct'):.2f}%)")
+    dd_ml, dd_ml_problem = _drawdown_value(ml, "ML")
+    dd_base, dd_base_problem = _drawdown_value(base, "base")
+    if dd_ml_problem or dd_base_problem:
+        problems = "; ".join(p for p in (dd_ml_problem, dd_base_problem) if p)
+        log.warning("ml_promotion: drawdown check cannot run, ML not promoted: %s", problems)
+        reasons.append(f"drawdown cannot be compared: {problems}")
+    elif not (dd_ml <= dd_base):
+        reasons.append(f"worse drawdown (ML {dd_ml:.2f}% vs base {dd_base:.2f}%)")
     by_ml, by_base = ml.get("by_year"), base.get("by_year")
     sub = []
     if by_ml is None or len(by_ml) == 0 or by_base is None or len(by_base) == 0:
