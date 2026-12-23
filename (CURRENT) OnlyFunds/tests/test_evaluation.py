@@ -25,3 +25,74 @@ def test_verdict_rules():
     assert not verdict(fixed, wf)["credible_edge"].iloc[0]
     fixed.loc[0, "profit_factor"] = 1.05
     assert "profit factor" in verdict(fixed, wf)["reasons"].iloc[0]
+
+
+def _passing_frames():
+    import pandas as pd
+    fixed = pd.DataFrame([{"dataset": "d", "strategy": "s", "trades": 50, "profit_factor": 1.5,
+                           "total_return_pct": 15.0, "buy_and_hold_return_pct": 5.0}])
+    wf = pd.DataFrame([{"dataset": "d", "strategy": "s", "oos_compounded_return_pct": 5.0,
+                        "oos_buy_hold_compounded_pct": 1.0, "profitable_folds": 3, "folds": 4}])
+    return fixed, wf
+
+
+def test_verdict_fully_passing_row():
+    fixed, wf = _passing_frames()
+    v = verdict(fixed, wf)
+    assert bool(v["credible_edge"].iloc[0]) is True
+    assert v["reasons"].iloc[0] == "passes all checks"
+
+
+def test_verdict_nan_profit_factor_fails_and_logs(caplog):
+    import logging
+    fixed, wf = _passing_frames()
+    fixed.loc[0, "profit_factor"] = float("nan")
+    with caplog.at_level(logging.WARNING, logger="core.evaluation"):
+        v = verdict(fixed, wf)
+    assert bool(v["credible_edge"].iloc[0]) is False
+    assert "missing or NaN profit_factor" in v["reasons"].iloc[0]
+    assert any("profit_factor" in m and "'d'" in m and "'s'" in m for m in caplog.messages)
+
+
+def test_verdict_none_profit_factor_fails():
+    fixed, wf = _passing_frames()
+    fixed["profit_factor"] = fixed["profit_factor"].astype(object)
+    fixed.at[0, "profit_factor"] = None
+    v = verdict(fixed, wf)
+    assert bool(v["credible_edge"].iloc[0]) is False
+    assert "profit_factor" in v["reasons"].iloc[0]
+
+
+def test_verdict_missing_fixed_column_fails():
+    fixed, wf = _passing_frames()
+    fixed = fixed.drop(columns=["trades"])
+    v = verdict(fixed, wf)
+    assert bool(v["credible_edge"].iloc[0]) is False
+    assert "missing or NaN trades" in v["reasons"].iloc[0]
+
+
+def test_verdict_nan_walk_forward_metric_fails(caplog):
+    import logging
+    fixed, wf = _passing_frames()
+    wf.loc[0, "oos_buy_hold_compounded_pct"] = float("nan")
+    with caplog.at_level(logging.WARNING, logger="core.evaluation"):
+        v = verdict(fixed, wf)
+    assert bool(v["credible_edge"].iloc[0]) is False
+    assert "missing or NaN walk-forward oos_buy_hold_compounded_pct" in v["reasons"].iloc[0]
+    assert any("oos_buy_hold_compounded_pct" in m for m in caplog.messages)
+
+
+def test_verdict_nan_folds_skips_formatting_without_error():
+    fixed, wf = _passing_frames()
+    wf.loc[0, "folds"] = float("nan")
+    v = verdict(fixed, wf)
+    assert bool(v["credible_edge"].iloc[0]) is False
+    assert "missing or NaN walk-forward folds" in v["reasons"].iloc[0]
+
+
+def test_verdict_nan_trades_with_other_failure_keeps_both_reasons():
+    fixed, wf = _passing_frames()
+    fixed.loc[0, "trades"] = float("nan")
+    fixed.loc[0, "profit_factor"] = 1.0
+    reasons = verdict(fixed, wf)["reasons"].iloc[0]
+    assert "missing or NaN trades" in reasons and "profit factor 1.00" in reasons

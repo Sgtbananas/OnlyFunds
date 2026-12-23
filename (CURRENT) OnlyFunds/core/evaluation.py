@@ -10,6 +10,7 @@ enough trades, and its profit factor exceeds 1.1.
 from __future__ import annotations
 
 import copy
+import logging
 from typing import Dict, Iterable, List, Optional
 
 import pandas as pd
@@ -20,6 +21,22 @@ from core.backtester import BacktestConfig, run_backtest
 EVAL_GRID = {"threshold": [0.25, 0.35, 0.45], "exit_rules.stop_atr_mult": [1.0, 1.5, 2.0]}
 COLUMNS = ["dataset", "strategy", "trades", "trades_per_day", "total_return_pct", "buy_and_hold_return_pct",
            "max_drawdown_pct", "profit_factor", "expectancy", "win_rate_pct", "sharpe", "sortino", "fees_paid"]
+VERDICT_FIXED_METRICS = ("trades", "profit_factor", "total_return_pct", "buy_and_hold_return_pct")
+VERDICT_WF_METRICS = ("oos_compounded_return_pct", "oos_buy_hold_compounded_pct", "profitable_folds", "folds")
+
+logger = logging.getLogger(__name__)
+
+
+def _missing_metrics(row: pd.Series, metrics: Iterable[str], ds, st, source: str) -> set:
+    """Return the metrics that are absent, None or NaN in ``row``, logging a warning for each."""
+    missing = set()
+    for m in metrics:
+        if m not in row.index or pd.isna(row[m]):
+            value = "absent" if m not in row.index else repr(row[m])
+            logger.warning("verdict: %s metric %r is missing or NaN (value=%s) for dataset=%r strategy=%r; "
+                           "row cannot be credible", source, m, value, ds, st)
+            missing.add(m)
+    return missing
 
 
 def evaluate(frames: Dict[str, pd.DataFrame], base: Optional[BacktestConfig] = None,
@@ -57,19 +74,25 @@ def verdict(fixed: pd.DataFrame, wf: pd.DataFrame, min_trades: int = 30) -> pd.D
         r = g.iloc[0]
         w = wf[(wf["dataset"] == ds) & (wf["strategy"] == st)] if len(wf) else pd.DataFrame()
         reasons = []
-        if r["trades"] < min_trades:
+        bad = _missing_metrics(r, VERDICT_FIXED_METRICS, ds, st, "fixed")
+        reasons.extend(f"missing or NaN {m}" for m in VERDICT_FIXED_METRICS if m in bad)
+        if "trades" not in bad and r["trades"] < min_trades:
             reasons.append(f"only {int(r['trades'])} trades")
-        if r["profit_factor"] <= 1.1:
+        if "profit_factor" not in bad and r["profit_factor"] <= 1.1:
             reasons.append(f"profit factor {r['profit_factor']:.2f}")
-        if r["total_return_pct"] <= r["buy_and_hold_return_pct"]:
+        if not bad & {"total_return_pct", "buy_and_hold_return_pct"} \
+                and r["total_return_pct"] <= r["buy_and_hold_return_pct"]:
             reasons.append("does not beat buy-and-hold")
         if len(w):
             w0 = w.iloc[0]
-            if w0["oos_compounded_return_pct"] <= 0:
+            wbad = _missing_metrics(w0, VERDICT_WF_METRICS, ds, st, "walk-forward")
+            reasons.extend(f"missing or NaN walk-forward {m}" for m in VERDICT_WF_METRICS if m in wbad)
+            if "oos_compounded_return_pct" not in wbad and w0["oos_compounded_return_pct"] <= 0:
                 reasons.append("walk-forward OOS not profitable")
-            if w0["profitable_folds"] <= w0["folds"] / 2:
+            if not wbad & {"profitable_folds", "folds"} and w0["profitable_folds"] <= w0["folds"] / 2:
                 reasons.append(f"{int(w0['profitable_folds'])}/{int(w0['folds'])} profitable folds")
-            if w0["oos_compounded_return_pct"] <= w0["oos_buy_hold_compounded_pct"]:
+            if not wbad & {"oos_compounded_return_pct", "oos_buy_hold_compounded_pct"} \
+                    and w0["oos_compounded_return_pct"] <= w0["oos_buy_hold_compounded_pct"]:
                 reasons.append("walk-forward OOS does not beat buy-and-hold")
         rows.append({"dataset": ds, "strategy": st, "credible_edge": not reasons,
                      "reasons": "; ".join(reasons) or "passes all checks"})
