@@ -11,12 +11,12 @@ END = pd.Timestamp("2026-12-02T00:00:00Z")
 T = "2026-12-01T12:00:00+00:00"
 
 
-def _dep(tmp_path, decisions, archive=None):
+def _dep(tmp_path, decisions, archive=None, trades=None):
     paper = tmp_path / "paper"
     paper.mkdir()
     (paper / "paper_ledger.json").write_text(json.dumps({
         "initial_capital": 1000.0, "cash": 1000.0, "positions": {}, "last_prices": {},
-        "trades": [], "equity_history": [], "decisions": decisions}), encoding="utf-8")
+        "trades": trades or [], "equity_history": [], "decisions": decisions}), encoding="utf-8")
     if archive is not None:
         (paper / "archive").mkdir()
         (paper / "archive" / "decisions.jsonl").write_text(
@@ -71,3 +71,49 @@ def test_archive_and_ledger_decisions_are_combined(tmp_path):
 
 def test_missing_ledger_reports_note(tmp_path):
     assert paper_section(str(tmp_path), START, END) == {"note": "no paper ledger"}
+
+
+def _trade(exit_time, pnl=10.0, **kw):
+    t = {"pair": "BTC/USDT", "pnl": pnl, "fees": 1.0, "r_multiple": 0.5, **kw}
+    if exit_time is not ...:
+        t["exit_time"] = exit_time
+    return t
+
+
+def test_invalid_and_missing_exit_time_trades_are_skipped_and_logged(tmp_path, caplog):
+    trades = [_trade(T), _trade("not-a-timestamp", pnl=999.0), _trade(..., pnl=555.0)]
+    with caplog.at_level(logging.WARNING, logger="core.forward_reports"):
+        out = paper_section(_dep(tmp_path, [], trades=trades), START, END)
+    assert out["closed_trades_in_period"] == 1
+    assert out["realised_pnl_in_period"] == 10.0
+    assert out["fees_in_period"] == 1.0
+    assert out["malformed_trades_skipped"] == 2
+    msgs = [r.getMessage() for r in caplog.records if "exit_time" in r.getMessage()]
+    assert len(msgs) == 2
+    assert any("not-a-timestamp" in m for m in msgs)
+    assert any("exit_time=None" in m for m in msgs)
+
+
+def test_only_invalid_trades_reports_zero_closed(tmp_path):
+    trades = [_trade("garbage"), _trade(None)]
+    out = paper_section(_dep(tmp_path, [], trades=trades), START, END)
+    assert out["closed_trades_in_period"] == 0
+    assert out["realised_pnl_in_period"] == 0.0
+    assert out["malformed_trades_skipped"] == 2
+
+
+def test_trades_outside_period_excluded_but_counted_all_time(tmp_path):
+    trades = [_trade(T, pnl=5.0), _trade("2026-11-01T00:00:00+00:00", pnl=7.0)]
+    out = paper_section(_dep(tmp_path, [], trades=trades), START, END)
+    assert out["closed_trades_in_period"] == 1
+    assert out["realised_pnl_in_period"] == 5.0
+    assert out["malformed_trades_skipped"] == 0
+    assert out["all_time"]["evidence"]["n"] == 2
+
+
+def test_non_dict_trade_records_are_skipped_and_logged(tmp_path, caplog):
+    with caplog.at_level(logging.WARNING, logger="core.forward_reports"):
+        out = paper_section(_dep(tmp_path, [], trades=[_trade(T), "junk", 42]), START, END)
+    assert out["closed_trades_in_period"] == 1
+    assert out["malformed_trades_skipped"] == 2
+    assert any("not dicts" in r.getMessage() for r in caplog.records)

@@ -123,8 +123,23 @@ def paper_section(dep: str, start: pd.Timestamp, end: pd.Timestamp) -> Dict[str,
             logger.warning("forward_reports.paper_section: skipping malformed decision record in %s "
                            "(not a dict or missing a non-empty string 'action'): %r", dep, x)
     dec = within(valid, "time", start, end)
-    trades = pd.DataFrame(led.get("trades", []))
-    closed = trades[[start <= utc(t) < end for t in trades["exit_time"]]] if len(trades) else trades
+    trade_rows = [t for t in (led.get("trades") or []) if isinstance(t, dict)]
+    closed_rows, bad_trades = [], 0
+    for tr in trade_rows:
+        t = utc(tr.get("exit_time"))
+        if t is None or pd.isna(t):
+            bad_trades += 1
+            logger.warning("forward_reports.paper_section: skipping trade with missing or unparseable "
+                           "exit_time in %s (exit_time=%r, pair=%r)", dep, tr.get("exit_time"), tr.get("pair"))
+            continue
+        if start <= t < end:
+            closed_rows.append(tr)
+    non_dict = len(led.get("trades") or []) - len(trade_rows)
+    if non_dict:
+        logger.warning("forward_reports.paper_section: skipping %d trade record(s) in %s that are not dicts",
+                       non_dict, dep)
+    trades = pd.DataFrame(trade_rows)
+    closed = pd.DataFrame(closed_rows)
     prices = led.get("last_prices", {})
     positions = led.get("positions", {})
     unreal = sum(float(p["qty"]) * float(prices.get(k, p["entry_price"])) - float(p["qty"]) * float(p["entry_price"])
@@ -145,7 +160,8 @@ def paper_section(dep: str, start: pd.Timestamp, end: pd.Timestamp) -> Dict[str,
            "rejection_reasons": _reason_counts(dec, lambda a: a in PAPER_ACTIONS_REJECTED, 100),
            "risk_limit_events": _reason_counts(dec, lambda a: a == "BLOCKED", 80),
            "kill_switch_or_halt_events": int((d["action"] == "HALT").sum()) if len(d) else 0,
-           "malformed_decisions_skipped": len(malformed)}
+           "malformed_decisions_skipped": len(malformed),
+           "malformed_trades_skipped": bad_trades + non_dict}
     if len(buys) and "ask" in buys:
         s = (buys["price"] / buys["ask"] - 1).dropna()
         out["entry_slippage_vs_ask_bps_mean"] = float(s.mean() * 1e4) if len(s) else None
