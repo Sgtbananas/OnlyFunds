@@ -1,0 +1,64 @@
+{
+  "exchange": "binance",
+  "symbol": "PEOPLEUSDT",
+  "interval": "4h",
+  "source_url": "https://api.binance.com/api/v3/klines",
+  "request": {
+    "url": "https://api.binance.com/api/v3/klines",
+    "symbol": "PEOPLEUSDT",
+    "interval": "4h",
+    "start": "2019-01-01",
+    "end_exclusive": "2025-01-01"
+  },
+  "downloaded_at_utc": "2026-11-11T07:01:39+00:00",
+  "rows": 6629,
+  "sha256": "c9d2bdbc6a7c5212d699584d1aa9ae24c8ac9ad437a7dd2aaab426fd788b84e7",
+  "quality": {
+    "rows": 6629,
+    "first_candle": "2021-12-23 04:00:00+00:00",
+    "last_candle": "2024-12-31 20:00:00+00:00",
+    "expected_rows": 6629,
+    "duplicates": 0,
+    "unsorted": false,
+    "misaligned": 0,
+    "missing_candles": 0,
+    "gap_count": 0,
+    "largest_gaps": [],
+    "nan_values": 0,
+    "non_positive_prices": 0,
+    "high_below_open_close_or_low": 0,
+    "low_above_open_close_or_high": 0,
+    "negative_volume": 0,
+    "zero_volume_candles": 0,
+    "max_abs_hourly_log_return": 1.1772284218750526,
+    "extreme_moves_over_25pct": 12,
+    "problems": [],
+    "warnings": [
+      "extreme_moves_over_25pct"
+    ],
+    "ok": true
+  },
+  "note": "Exchange-sourced candles; missing candles are not filled. Not CoinEx data.",
+  "cost_assumptions": {
+    "exchange": {
+      "fee_rate_per_side": {
+        "value": 0.001,
+        "status": "published Binance base spot fee (no VIP/BNB discount); not verified for any account"
+      },
+      "slippage_pct": {
+        "value": 0.0005,
+        "status": "assumption, not measured"
+      },
+      "stop_slippage_pct": {
+        "value": 0.002,
+        "status": "assumption, not measured"
+      }
+    },
+    "evaluation_default": {
+      "fee_rate_per_side": {
+        "value": 0.002,
+        "status": "CoinEx default taker fee as shown in the CoinEx API v2 documentation example; used for all OF2 evaluations; not verified for any account"
+      }
+    }
+  }
+}

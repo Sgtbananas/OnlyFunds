@@ -1,0 +1,70 @@
+{
+  "exchange": "binance",
+  "symbol": "RVNUSDT",
+  "interval": "4h",
+  "source_url": "https://api.binance.com/api/v3/klines",
+  "request": {
+    "url": "https://api.binance.com/api/v3/klines",
+    "symbol": "RVNUSDT",
+    "interval": "4h",
+    "start": "2019-01-01",
+    "end_exclusive": "2025-01-01"
+  },
+  "downloaded_at_utc": "2026-11-11T07:02:31+00:00",
+  "rows": 11546,
+  "sha256": "c53685210fd3a9e285cca9d48ef44ca8c945686025877ab81cdf5cd007b14a8c",
+  "quality": {
+    "rows": 11546,
+    "first_candle": "2019-09-25 12:00:00+00:00",
+    "last_candle": "2024-12-31 20:00:00+00:00",
+    "expected_rows": 11547,
+    "duplicates": 0,
+    "unsorted": false,
+    "misaligned": 0,
+    "missing_candles": 1,
+    "gap_count": 1,
+    "largest_gaps": [
+      {
+        "after": "2020-02-19 08:00:00+00:00",
+        "missing": 1
+      }
+    ],
+    "nan_values": 0,
+    "non_positive_prices": 0,
+    "high_below_open_close_or_low": 0,
+    "low_above_open_close_or_high": 0,
+    "negative_volume": 0,
+    "zero_volume_candles": 0,
+    "max_abs_hourly_log_return": 0.42839510682532644,
+    "extreme_moves_over_25pct": 4,
+    "problems": [],
+    "warnings": [
+      "missing_candles",
+      "extreme_moves_over_25pct"
+    ],
+    "ok": true
+  },
+  "note": "Exchange-sourced candles; missing candles are not filled. Not CoinEx data.",
+  "cost_assumptions": {
+    "exchange": {
+      "fee_rate_per_side": {
+        "value": 0.001,
+        "status": "published Binance base spot fee (no VIP/BNB discount); not verified for any account"
+      },
+      "slippage_pct": {
+        "value": 0.0005,
+        "status": "assumption, not measured"
+      },
+      "stop_slippage_pct": {
+        "value": 0.002,
+        "status": "assumption, not measured"
+      }
+    },
+    "evaluation_default": {
+      "fee_rate_per_side": {
+        "value": 0.002,
+        "status": "CoinEx default taker fee as shown in the CoinEx API v2 documentation example; used for all OF2 evaluations; not verified for any account"
+      }
+    }
+  }
+}

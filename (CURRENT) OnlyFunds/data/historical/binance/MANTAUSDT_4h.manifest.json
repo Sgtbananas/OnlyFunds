@@ -1,0 +1,62 @@
+{
+  "exchange": "binance",
+  "symbol": "MANTAUSDT",
+  "interval": "4h",
+  "source_url": "https://api.binance.com/api/v3/klines",
+  "request": {
+    "url": "https://api.binance.com/api/v3/klines",
+    "symbol": "MANTAUSDT",
+    "interval": "4h",
+    "start": "2019-01-01",
+    "end_exclusive": "2025-01-01"
+  },
+  "downloaded_at_utc": "2026-11-11T07:00:09+00:00",
+  "rows": 2092,
+  "sha256": "a96f0dda4c7eb9fa925b0038386a6a1cf2585e7e7e13c26f41e2c257afd7cc0e",
+  "quality": {
+    "rows": 2092,
+    "first_candle": "2024-01-18 08:00:00+00:00",
+    "last_candle": "2024-12-31 20:00:00+00:00",
+    "expected_rows": 2092,
+    "duplicates": 0,
+    "unsorted": false,
+    "misaligned": 0,
+    "missing_candles": 0,
+    "gap_count": 0,
+    "largest_gaps": [],
+    "nan_values": 0,
+    "non_positive_prices": 0,
+    "high_below_open_close_or_low": 0,
+    "low_above_open_close_or_high": 0,
+    "negative_volume": 0,
+    "zero_volume_candles": 0,
+    "max_abs_hourly_log_return": 0.1961096194348485,
+    "extreme_moves_over_25pct": 0,
+    "problems": [],
+    "warnings": [],
+    "ok": true
+  },
+  "note": "Exchange-sourced candles; missing candles are not filled. Not CoinEx data.",
+  "cost_assumptions": {
+    "exchange": {
+      "fee_rate_per_side": {
+        "value": 0.001,
+        "status": "published Binance base spot fee (no VIP/BNB discount); not verified for any account"
+      },
+      "slippage_pct": {
+        "value": 0.0005,
+        "status": "assumption, not measured"
+      },
+      "stop_slippage_pct": {
+        "value": 0.002,
+        "status": "assumption, not measured"
+      }
+    },
+    "evaluation_default": {
+      "fee_rate_per_side": {
+        "value": 0.002,
+        "status": "CoinEx default taker fee as shown in the CoinEx API v2 documentation example; used for all OF2 evaluations; not verified for any account"
+      }
+    }
+  }
+}
