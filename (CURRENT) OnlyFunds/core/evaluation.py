@@ -89,11 +89,19 @@ def verdict(fixed: pd.DataFrame, wf: pd.DataFrame, min_trades: int = 30) -> pd.D
             reasons.extend(f"missing or NaN walk-forward {m}" for m in VERDICT_WF_METRICS if m in wbad)
             if "oos_compounded_return_pct" not in wbad and w0["oos_compounded_return_pct"] <= 0:
                 reasons.append("walk-forward OOS not profitable")
-            if not wbad & {"profitable_folds", "folds"} and w0["profitable_folds"] <= w0["folds"] / 2:
+            if "folds" not in wbad and w0["folds"] <= 0:
+                logger.warning("verdict: walk-forward folds=%s for dataset=%r strategy=%r; row cannot be credible",
+                               w0["folds"], ds, st)
+                reasons.append("walk-forward has no folds")
+            elif not wbad & {"profitable_folds", "folds"} and w0["profitable_folds"] <= w0["folds"] / 2:
                 reasons.append(f"{int(w0['profitable_folds'])}/{int(w0['folds'])} profitable folds")
             if not wbad & {"oos_compounded_return_pct", "oos_buy_hold_compounded_pct"} \
                     and w0["oos_compounded_return_pct"] <= w0["oos_buy_hold_compounded_pct"]:
                 reasons.append("walk-forward OOS does not beat buy-and-hold")
+        else:
+            logger.warning("verdict: no walk-forward OOS results for dataset=%r strategy=%r "
+                           "(walk-forward rows supplied: %d); row cannot be credible", ds, st, len(wf))
+            reasons.append("no walk-forward OOS results")
         rows.append({"dataset": ds, "strategy": st, "credible_edge": not reasons,
                      "reasons": "; ".join(reasons) or "passes all checks"})
     return pd.DataFrame(rows)

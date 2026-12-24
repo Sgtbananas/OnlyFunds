@@ -96,3 +96,51 @@ def test_verdict_nan_trades_with_other_failure_keeps_both_reasons():
     fixed.loc[0, "profit_factor"] = 1.0
     reasons = verdict(fixed, wf)["reasons"].iloc[0]
     assert "missing or NaN trades" in reasons and "profit factor 1.00" in reasons
+
+
+def test_verdict_empty_walk_forward_is_not_credible(caplog):
+    import logging
+    import pandas as pd
+    fixed, _ = _passing_frames()
+    with caplog.at_level(logging.WARNING, logger="core.evaluation"):
+        v = verdict(fixed, pd.DataFrame())
+    assert bool(v["credible_edge"].iloc[0]) is False
+    assert "no walk-forward OOS results" in v["reasons"].iloc[0]
+    assert "no walk-forward OOS results" in caplog.text and "'d'" in caplog.text
+
+
+def test_verdict_walk_forward_for_other_pair_only_is_not_credible():
+    fixed, wf = _passing_frames()
+    wf.loc[0, "strategy"] = "other"
+    v = verdict(fixed, wf)
+    assert bool(v["credible_edge"].iloc[0]) is False
+    assert "no walk-forward OOS results" in v["reasons"].iloc[0]
+
+
+def test_verdict_zero_folds_is_not_credible(caplog):
+    import logging
+    fixed, wf = _passing_frames()
+    wf.loc[0, "folds"] = 0
+    wf.loc[0, "profitable_folds"] = 0
+    with caplog.at_level(logging.WARNING, logger="core.evaluation"):
+        v = verdict(fixed, wf)
+    assert bool(v["credible_edge"].iloc[0]) is False
+    assert "walk-forward has no folds" in v["reasons"].iloc[0]
+    assert "profitable folds" not in v["reasons"].iloc[0]
+    assert "folds=0" in caplog.text
+
+
+def test_evaluate_without_walk_forward_is_not_credible(monkeypatch):
+    import core.evaluation as ev_mod
+
+    class _Result:
+        metrics = {"trades": 80, "trades_per_day": 1.0, "total_return_pct": 20.0, "buy_and_hold_return_pct": 2.0,
+                   "max_drawdown_pct": 5.0, "profit_factor": 2.0, "expectancy": 1.0, "win_rate_pct": 60.0,
+                   "sharpe": 2.0, "sortino": 3.0, "fees_paid": 1.0}
+
+    monkeypatch.setattr(ev_mod, "run_backtest", lambda df, cfg, name: _Result())
+    out = ev_mod.evaluate({"d": None}, BacktestConfig(), strategies=("auto",), walk_forward_folds=0)
+    assert out["walk_forward"].empty
+    v = out["verdict"]
+    assert bool(v["credible_edge"].iloc[0]) is False
+    assert "no walk-forward OOS results" in v["reasons"].iloc[0]
