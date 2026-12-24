@@ -189,11 +189,16 @@ class ForwardPaperEngine:
         seen = self.state.setdefault("last_observed_ms", {})
         for name in sorted(f for f in os.listdir(od) if f.endswith(".jsonl"))[-files:]:
             with open(os.path.join(od, name), encoding="utf-8") as f:
-                for line in f:
+                for lineno, line in enumerate(f, start=1):
+                    if not line.strip():
+                        continue
                     try:
                         o = json.loads(line)
                         pair, ms = o["pair"], int(o["candle"]["created_at"])
-                    except (ValueError, KeyError, TypeError):
+                    except (ValueError, KeyError, TypeError) as e:
+                        logger.warning("ForwardPaperEngine._sync_observed_from_disk: skipped unreadable observation "
+                                       "in %s line %d (%s: %s); its candle cannot advance last_observed_ms",
+                                       name, lineno, type(e).__name__, e)
                         continue
                     if ms > int(seen.get(pair) or 0):
                         seen[pair] = ms

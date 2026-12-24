@@ -306,3 +306,37 @@ def test_observe_stores_candle_time_with_regime(tmp_path):
     ms, reg = eng._regime["SYN"]
     assert ms == int(live.completed_klines("SYN")["created_at"].iloc[-1])
     assert isinstance(reg, dict) and "trend" in reg
+
+
+def test_sync_observed_from_disk_logs_bad_lines_and_still_uses_valid_ones(tmp_path, caplog):
+    od = tmp_path / "observations"
+    od.mkdir()
+    valid_ms = 1_700_000_000_000
+    (od / "2026-12-24.jsonl").write_text(
+        "{not json\n"                                            # line 1: malformed JSON
+        + json.dumps({"pair": "SYN"}) + "\n"                     # line 2: no 'candle'
+        + "   \n"                                                # line 3: blank, skipped quietly
+        + json.dumps({"pair": "SYN", "candle": {"created_at": "abc"}}) + "\n"   # line 4: bad timestamp
+        + json.dumps({"pair": "SYN", "candle": {"created_at": valid_ms}}) + "\n",  # line 5: valid
+        encoding="utf-8")
+    with caplog.at_level("WARNING", logger="core.forward"):
+        eng = engine(tmp_path, FakeLive())
+    msgs = [r.getMessage() for r in caplog.records if "_sync_observed_from_disk" in r.getMessage()]
+    assert len(msgs) == 3, msgs
+    assert all("2026-12-24.jsonl" in m for m in msgs)
+    assert "line 1 " in msgs[0] and "JSONDecodeError" in msgs[0]
+    assert "line 2 " in msgs[1] and "KeyError" in msgs[1] and "candle" in msgs[1]
+    assert "line 4 " in msgs[2] and "ValueError" in msgs[2]
+    assert not any("line 3 " in m for m in msgs)
+    assert eng.state["last_observed_ms"]["SYN"] == valid_ms
+
+
+def test_sync_observed_from_disk_all_bad_lines_leaves_marker_unset_and_logged(tmp_path, caplog):
+    od = tmp_path / "observations"
+    od.mkdir()
+    (od / "2026-12-24.jsonl").write_text("[1, 2]\n\n", encoding="utf-8")   # JSON but not an object
+    with caplog.at_level("WARNING", logger="core.forward"):
+        eng = engine(tmp_path, FakeLive())
+    msgs = [r.getMessage() for r in caplog.records if "_sync_observed_from_disk" in r.getMessage()]
+    assert len(msgs) == 1 and "line 1 " in msgs[0] and "TypeError" in msgs[0]
+    assert "SYN" not in eng.state.get("last_observed_ms", {})
