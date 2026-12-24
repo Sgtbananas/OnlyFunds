@@ -103,6 +103,22 @@ def _drawdown_value(p: Dict[str, Any], side: str) -> Tuple[Optional[float], Opti
     return value, None
 
 
+def _model_auc(model_report: Dict[str, Any]) -> float:
+    """The model's held-out AUC for a reason string; nan when missing, None or not a number.
+
+    A missing or None AUC is ordinary (the model report may not carry one) and gives nan quietly;
+    a value that is present but not a number is logged, because it means a malformed report.
+    """
+    raw = model_report.get("validation_auc")
+    if raw is None:
+        return float("nan")
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        log.warning("ml_promotion: model_report validation_auc is not a number: %r; shown as nan", raw)
+        return float("nan")
+
+
 def ml_promotion(base: Dict[str, Any], ml: Dict[str, Any], base_r: np.ndarray, ml_r: np.ndarray,
                  model_report: Dict[str, Any], ml_eligibility: Dict[str, Any],
                  rules: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -112,7 +128,7 @@ def ml_promotion(base: Dict[str, Any], ml: Dict[str, Any], base_r: np.ndarray, m
     if ml["trades"] < r["ml_min_trades"]:
         reasons.append(f"ML sample too small: {ml['trades']} VAL trades < {r['ml_min_trades']}")
     if r["ml_require_model_useful"] and not model_report.get("useful"):
-        reasons.append(f"model's own held-out check says not useful (AUC {model_report.get('validation_auc', float('nan')):.3f})")
+        reasons.append(f"model's own held-out check says not useful (AUC {_model_auc(model_report):.3f})")
     if not ml_eligibility["eligible"]:
         reasons.append("ML variant fails the P3 validation criteria: " + "; ".join(ml_eligibility["reasons"]))
     lo, hi = bootstrap_diff_lower(np.asarray(ml_r, float), np.asarray(base_r, float))

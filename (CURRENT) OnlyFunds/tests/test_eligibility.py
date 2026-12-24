@@ -92,3 +92,48 @@ def test_malformed_drawdown_rejects(samples, bad, text):
 def test_numeric_strings_and_numpy_values_are_accepted(samples):
     d = run(pooled(800, 0.05, dd=np.float64(6.0)), pooled(600, 0.35, dd="5.5"), samples)
     assert dd_reasons(d) == [] and d["promoted"], d["reasons"]
+
+
+# --- model AUC in the "not useful" reason: None, missing or non-numeric must not crash the gate ---
+
+def run_model(model_report, samples):
+    base_r, ml_r = samples
+    return E.ml_promotion(pooled(800, 0.05, dd=6.0), pooled(600, 0.35, dd=5.0), base_r, ml_r,
+                          model_report, ELIG_OK, {"ml_require_model_useful": True})
+
+
+def auc_reasons(d):
+    return [r for r in d["reasons"] if "AUC" in r]
+
+
+def test_none_auc_gives_nan_reason_not_typeerror(samples):
+    d = run_model({"useful": False, "validation_auc": None}, samples)
+    assert not d["promoted"]
+    assert auc_reasons(d) == ["model's own held-out check says not useful (AUC nan)"]
+    assert d["evidence"]["model_auc"] is None
+
+
+def test_missing_auc_gives_nan_reason(samples):
+    d = run_model({"useful": False}, samples)
+    assert not d["promoted"]
+    assert auc_reasons(d) == ["model's own held-out check says not useful (AUC nan)"]
+
+
+def test_non_numeric_auc_is_logged_and_gives_nan(samples, caplog):
+    with caplog.at_level(logging.WARNING, logger="core.eligibility"):
+        d = run_model({"useful": False, "validation_auc": "high"}, samples)
+    assert not d["promoted"]
+    assert auc_reasons(d) == ["model's own held-out check says not useful (AUC nan)"]
+    assert "ml_promotion" in caplog.text and "'high'" in caplog.text
+
+
+def test_numeric_auc_still_shown_to_three_decimals(samples):
+    d = run_model({"useful": False, "validation_auc": 0.51234}, samples)
+    assert auc_reasons(d) == ["model's own held-out check says not useful (AUC 0.512)"]
+    d = run_model({"useful": False, "validation_auc": np.float64(0.5)}, samples)
+    assert auc_reasons(d) == ["model's own held-out check says not useful (AUC 0.500)"]
+
+
+def test_useful_model_adds_no_auc_reason_even_when_auc_is_none(samples):
+    d = run_model({"useful": True, "validation_auc": None}, samples)
+    assert auc_reasons(d) == [] and d["promoted"], d["reasons"]
