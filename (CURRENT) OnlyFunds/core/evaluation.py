@@ -39,6 +39,28 @@ def _missing_metrics(row: pd.Series, metrics: Iterable[str], ds, st, source: str
     return missing
 
 
+def _oos_buy_hold_compounded(folds: pd.DataFrame, ds, st) -> float:
+    """Compound per-fold OOS buy-and-hold returns (in %) into one figure.
+
+    Returns NaN, with a warning naming the dataset, strategy and condition, when
+    the folds are empty, lack ``oos_buy_hold_pct`` or contain a missing/NaN value,
+    so ``verdict`` reports a missing benchmark instead of comparing against 0%.
+    """
+    if "oos_buy_hold_pct" not in folds.columns:
+        condition = "column 'oos_buy_hold_pct' absent from walk-forward folds"
+    elif len(folds) == 0:
+        condition = "walk-forward folds are empty"
+    else:
+        bh = pd.to_numeric(folds["oos_buy_hold_pct"], errors="coerce")
+        n_bad = int(bh.isna().sum())
+        if not n_bad:
+            return float(((1 + bh / 100).prod() - 1) * 100)
+        condition = f"{n_bad} of {len(bh)} folds have missing/NaN/non-numeric oos_buy_hold_pct"
+    logger.warning("evaluate: OOS buy-and-hold benchmark unavailable for dataset=%r strategy=%r: %s; "
+                   "oos_buy_hold_compounded_pct set to NaN", ds, st, condition)
+    return float("nan")
+
+
 def evaluate(frames: Dict[str, pd.DataFrame], base: Optional[BacktestConfig] = None,
              strategies: Iterable[str] = ("auto", "trend_following", "mean_reversion", "stacked"),
              walk_forward_folds: int = 4, grid: Optional[Dict] = None) -> Dict[str, pd.DataFrame]:
@@ -58,8 +80,7 @@ def evaluate(frames: Dict[str, pd.DataFrame], base: Optional[BacktestConfig] = N
                 wf_rows.append({
                     "dataset": name, "strategy": strat,
                     "oos_compounded_return_pct": wf["oos_compounded_return_pct"],
-                    "oos_buy_hold_compounded_pct": float(((1 + f.get("oos_buy_hold_pct", pd.Series([0.0])).fillna(0)
-                                                           / 100).prod() - 1) * 100),
+                    "oos_buy_hold_compounded_pct": _oos_buy_hold_compounded(f, name, strat),
                     "profitable_folds": wf["profitable_folds"], "folds": wf["n_folds"],
                     "oos_trades": int(f["oos_trades"].sum()),
                 })
