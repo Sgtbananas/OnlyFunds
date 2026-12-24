@@ -162,3 +162,95 @@ def test_stale_coin_stays_in_evaluation(shadow):
     assert rec["status"] == "ok" and rec["data_status"]["BTCUSDT"]["stale"]
     assert rec["evaluated_through_utc_day"] == "2027-02-28"                    # not limited by the stale coin
     assert "BTCUSDT" in rec["results"]["T50"]["universe_available"]
+
+
+# --- core.forward.ShadowTracker input validation (NaN / inf / non-positive / malformed inputs)
+import logging  # noqa: E402
+
+from core.forward import ShadowTracker  # noqa: E402
+from core.positions import ExitRules  # noqa: E402
+
+
+def _tracker(tmp_path):
+    return ShadowTracker(str(tmp_path / "shadow.json"), ExitRules(), 0.001, 0.0005, 0.001)
+
+
+def _rec(**over):
+    rec = {"pair": "BTCUSDT", "strategy": "s", "candle_ms": 1_700_000_000_000, "interval": "1h",
+           "atr": 2.0, "ref_buy": 100.0}
+    rec.update(over)
+    return {k: v for k, v in rec.items() if v is not _DROP}
+
+
+_DROP = object()
+
+
+@pytest.mark.parametrize("over, cond", [
+    ({"atr": float("nan")}, "atr must be finite"),
+    ({"atr": float("inf")}, "atr must be finite"),
+    ({"atr": -1.0}, "atr must be finite and > 0"),
+    ({"atr": "abc"}, "atr is not numeric"),
+    ({"atr": None}, "atr is not numeric"),
+    ({"ref_buy": float("nan")}, "reference price"),
+    ({"ref_buy": float("inf")}, "reference price"),
+    ({"ref_buy": -5.0}, "reference price (ref_buy/ask/price) must be finite and > 0"),
+    ({"ref_buy": "x"}, "reference price (ref_buy/ask/price) is not numeric"),
+    ({"ref_buy": _DROP}, "reference price (ref_buy/ask/price) is not numeric"),
+    ({"pair": _DROP}, "pair must be a non-empty string"),
+    ({"pair": ""}, "pair must be a non-empty string"),
+    ({"candle_ms": _DROP}, "candle_ms is missing"),
+    ({"candle_ms": "soon"}, "candle_ms is not an integer"),
+])
+def test_shadow_record_rejects_bad_inputs_with_warning(tmp_path, caplog, over, cond):
+    t = _tracker(tmp_path)
+    with caplog.at_level(logging.WARNING, logger="core.forward"):
+        assert t.record(_rec(**over)) is None
+    assert t.state["open"] == []
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("ShadowTracker.record" in m and cond in m for m in msgs), msgs
+
+
+def test_shadow_record_rejects_non_positive_planned_risk(tmp_path, caplog):
+    # a negative stop multiplier puts the stop above entry, so the planned risk is negative
+    t = ShadowTracker(str(tmp_path / "shadow.json"), ExitRules(stop_atr_mult=-50.0), 0.0, 0.0, 0.0)
+    with caplog.at_level(logging.WARNING, logger="core.forward"):
+        assert t.record(_rec()) is None
+    assert t.state["open"] == []
+    assert any("ShadowTracker.record" in r.getMessage() and "risk_per_unit" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_shadow_record_valid_input_opens_trade_and_saves_valid_json(tmp_path):
+    t = _tracker(tmp_path)
+    item = t.record(_rec(ref_buy="100.0"))           # numeric strings are accepted and converted
+    assert item is not None and len(t.state["open"]) == 1
+    assert item["entry"] > 0 and item["risk_per_unit"] > 0 and item["candle_ms"] == 1_700_000_000_000
+    t.save()
+    with open(tmp_path / "shadow.json", encoding="utf-8") as f:
+        json.loads(f.read(), parse_constant=lambda c: (_ for _ in ()).throw(AssertionError(c)))
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, float("nan"), None, "abc"])
+def test_shadow_update_skips_item_with_bad_risk_per_unit(tmp_path, caplog, bad):
+    t = _tracker(tmp_path)
+    item = t.record(_rec())
+    item["risk_per_unit"] = bad
+    step = 3600 * 1000
+    ms = item["candle_ms"]
+    candles = pd.DataFrame({"created_at": [ms + step, ms + 2 * step], "Open": [100.0, 100.0],
+                            "High": [200.0, 200.0], "Low": [99.0, 99.0], "Close": [150.0, 150.0]})
+    with caplog.at_level(logging.WARNING, logger="core.forward"):
+        done = t.update("BTCUSDT", candles)                # must not raise ZeroDivisionError
+    assert done == [] and t.state["open"] == [item] and t.state["resolved"] == []
+    assert any("ShadowTracker.update" in r.getMessage() and item["key"] in r.getMessage()
+               for r in caplog.records)
+
+
+def test_shadow_update_resolves_valid_item(tmp_path):
+    t = _tracker(tmp_path)
+    item = t.record(_rec())
+    ms = item["candle_ms"]
+    candles = pd.DataFrame({"created_at": [ms + 3600 * 1000], "Open": [100.0], "High": [200.0],
+                            "Low": [99.9], "Close": [150.0]})
+    done = t.update("BTCUSDT", candles)
+    assert len(done) == 1 and done[0]["exit_reason"] and np.isfinite(done[0]["r_multiple"])

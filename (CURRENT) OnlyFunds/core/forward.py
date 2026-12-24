@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -59,25 +60,62 @@ class ShadowTracker:
         return f"{rec.get('pair')}|{rec.get('strategy')}|{rec.get('candle_ms')}"
 
     def record(self, rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        atr, ref = rec.get("atr"), rec.get("ref_buy") or rec.get("ask") or rec.get("price")
-        if not atr or not ref or atr <= 0 or rec.get("candle_ms") is None:
+        pair, candle_ms = rec.get("pair"), rec.get("candle_ms")
+
+        def reject(cond: str) -> None:
+            logger.warning("ShadowTracker.record: rejected shadow trade for pair=%r candle_ms=%r: %s",
+                           pair, candle_ms, cond)
             return None
+
+        if not isinstance(pair, str) or not pair.strip():
+            return reject(f"pair must be a non-empty string (got {pair!r})")
+        if candle_ms is None:
+            return reject("candle_ms is missing")
+        try:
+            candle_ms = int(candle_ms)
+        except (TypeError, ValueError, OverflowError):
+            return reject(f"candle_ms is not an integer (got {rec.get('candle_ms')!r})")
+        raw_atr, raw_ref = rec.get("atr"), rec.get("ref_buy") or rec.get("ask") or rec.get("price")
+        try:
+            atr = float(raw_atr)
+        except (TypeError, ValueError):
+            return reject(f"atr is not numeric (got {raw_atr!r})")
+        if not math.isfinite(atr) or atr <= 0:
+            return reject(f"atr must be finite and > 0 (got {atr!r})")
+        try:
+            ref = float(raw_ref)
+        except (TypeError, ValueError):
+            return reject(f"reference price (ref_buy/ask/price) is not numeric (got {raw_ref!r})")
+        if not math.isfinite(ref) or ref <= 0:
+            return reject(f"reference price (ref_buy/ask/price) must be finite and > 0 (got {ref!r})")
         key = self._key(rec)
         if any(o["key"] == key for o in self.state["open"]) or any(o["key"] == key for o in self.state["resolved"]):
             return None   # duplicate opportunity
-        entry = apply_slippage(float(ref), "buy", self.slip)
+        entry = apply_slippage(ref, "buy", self.slip)
         stop = entry - self.rules.stop_atr_mult * atr
-        item = {"key": key, "pair": rec["pair"], "strategy": rec.get("strategy"), "regime": rec.get("regime"),
+        risk = planned_risk(1.0, entry, stop, self.fee, self.stop_slip)
+        if not math.isfinite(risk) or risk <= 0:
+            return reject(f"planned risk_per_unit must be finite and > 0 (got {risk!r}; entry={entry!r} stop={stop!r})")
+        item = {"key": key, "pair": pair, "strategy": rec.get("strategy"), "regime": rec.get("regime"),
                 "action": rec.get("action"), "reason": rec.get("reason"), "interval": rec.get("interval"),
-                "candle_ms": int(rec["candle_ms"]), "recorded_utc": _utc().isoformat(), "entry": entry, "atr": atr,
+                "candle_ms": candle_ms, "recorded_utc": _utc().isoformat(), "entry": entry, "atr": atr,
                 "stop": stop, "tp": entry + self.rules.tp_atr_mult * atr,
-                "risk_per_unit": planned_risk(1.0, entry, stop, self.fee, self.stop_slip), "bars": 0}
+                "risk_per_unit": risk, "bars": 0}
         self.state["open"].append(item)
         return item
 
     def update(self, pair: str, candles: pd.DataFrame) -> List[Dict[str, Any]]:
         done = []
         for item in [o for o in self.state["open"] if o["pair"] == pair]:
+            rpu = item.get("risk_per_unit")
+            try:
+                rpu_ok = math.isfinite(float(rpu)) and float(rpu) > 0
+            except (TypeError, ValueError):
+                rpu_ok = False
+            if not rpu_ok:
+                logger.warning("ShadowTracker.update: skipped shadow trade key=%r: risk_per_unit must be finite "
+                               "and > 0 (got %r); left open and unresolved", item.get("key"), rpu)
+                continue
             step = INTERVAL_SECONDS.get(item["interval"] or "1h", 3600) * 1000
             pos = Position(pair=pair, qty=1.0, entry_price=item["entry"], entry_time=item["recorded_utc"], entry_fee=0.0,
                            atr_at_entry=item["atr"], stop_loss=item["stop"], take_profit=item["tp"],
@@ -107,7 +145,7 @@ class ShadowTracker:
             if outcome:
                 reason, px = outcome
                 net = px * (1 - self.fee) - item["entry"] * (1 + self.fee)
-                item.update({"exit_reason": reason, "exit": px, "r_multiple": net / item["risk_per_unit"],
+                item.update({"exit_reason": reason, "exit": px, "r_multiple": net / float(rpu),
                              "resolved_utc": _utc().isoformat()})
                 self.state["open"].remove(item)
                 self.state["resolved"].append(item)
