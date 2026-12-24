@@ -117,3 +117,59 @@ def test_non_dict_trade_records_are_skipped_and_logged(tmp_path, caplog):
     assert out["closed_trades_in_period"] == 1
     assert out["malformed_trades_skipped"] == 2
     assert any("not dicts" in r.getMessage() for r in caplog.records)
+
+
+# ------------------------------------------------------------- entry slippage vs ask
+def _buy(**kw):
+    return {"time": T, "action": "BUY", "pair": "BTC/USDT", **kw}
+
+
+def _slip(tmp_path, caplog, decs):
+    with caplog.at_level(logging.WARNING, logger="core.forward_reports"):
+        out = paper_section(_dep(tmp_path, decs), START, END)
+    msgs = [r.getMessage() for r in caplog.records if "entry slippage" in r.getMessage()]
+    return out, msgs
+
+
+def test_slippage_valid_rows_mean_in_bps(tmp_path, caplog):
+    out, msgs = _slip(tmp_path, caplog, [_buy(price=101.0, ask=100.0), _buy(price=100.0, ask=100.0)])
+    assert abs(out["entry_slippage_vs_ask_bps_mean"] - 50.0) < 1e-9
+    assert out["entry_slippage_rows_excluded"] == 0
+    assert msgs == []
+
+
+def test_slippage_zero_ask_is_none_not_inf(tmp_path, caplog):
+    out, msgs = _slip(tmp_path, caplog, [_buy(price=100.0, ask=0)])
+    assert out["entry_slippage_vs_ask_bps_mean"] is None
+    assert out["entry_slippage_rows_excluded"] == 1
+    assert len(msgs) == 1 and "excluded 1 of 1" in msgs[0]
+    json.dumps(out, allow_nan=False)  # no Infinity/NaN leaks into the report
+
+
+def test_slippage_none_ask_and_none_price_do_not_raise(tmp_path, caplog):
+    out, msgs = _slip(tmp_path, caplog, [_buy(price=100.0, ask=None), _buy(price=None, ask=None)])
+    assert out["entry_slippage_vs_ask_bps_mean"] is None
+    assert out["entry_slippage_rows_excluded"] == 2
+    assert len(msgs) == 1
+
+
+def test_slippage_missing_price_column_is_none_and_logged(tmp_path, caplog):
+    out, msgs = _slip(tmp_path, caplog, [_buy(ask=100.0), _buy(ask=0)])
+    assert out["entry_slippage_vs_ask_bps_mean"] is None
+    assert out["entry_slippage_rows_excluded"] == 2
+    assert len(msgs) == 1 and "no 'price' column" in msgs[0]
+
+
+def test_slippage_mixed_rows_use_only_valid(tmp_path, caplog):
+    decs = [_buy(price=100.2, ask=100.0), _buy(price=100.0, ask=0), _buy(price=None, ask=100.0),
+            _buy(price="bad", ask=100.0), _buy(price=100.0, ask=-5), _buy(price=100.0)]
+    out, msgs = _slip(tmp_path, caplog, decs)
+    assert abs(out["entry_slippage_vs_ask_bps_mean"] - 20.0) < 1e-6
+    assert out["entry_slippage_rows_excluded"] == 5
+    assert len(msgs) == 1 and "excluded 5 of 6" in msgs[0]
+
+
+def test_slippage_absent_when_no_ask_recorded(tmp_path, caplog):
+    out, msgs = _slip(tmp_path, caplog, [_buy(price=100.0)])
+    assert "entry_slippage_vs_ask_bps_mean" not in out
+    assert msgs == []

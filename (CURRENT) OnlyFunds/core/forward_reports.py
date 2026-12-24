@@ -109,6 +109,32 @@ def _reason_counts(dec: List[Dict[str, Any]], match, limit: int) -> Dict[str, in
     return pd.Series(reasons, dtype=object).value_counts().to_dict() if reasons else {}
 
 
+def _entry_slippage_bps(dep: str, buys: pd.DataFrame) -> tuple:
+    """Mean entry slippage of BUY fills vs the quoted ask, in bps, over usable rows only.
+
+    A row is usable when price is a finite number and ask is a finite number > 0. Unusable rows are
+    excluded, counted and logged (never silently dropped). Returns (mean_bps or None, excluded_count).
+    """
+    n = len(buys)
+    if "price" not in buys:
+        logger.warning("forward_reports.paper_section: entry slippage not computed for %s: %d BUY row(s) "
+                       "have an 'ask' but no 'price' column", dep, n)
+        return None, n
+    price = pd.to_numeric(buys["price"], errors="coerce").astype(float)
+    ask = pd.to_numeric(buys["ask"], errors="coerce").astype(float)
+    bad_price = ~np.isfinite(price)
+    bad_ask = ~np.isfinite(ask) | (ask <= 0)
+    usable = ~(bad_price | bad_ask)
+    excluded = int(n - usable.sum())
+    if excluded:
+        logger.warning("forward_reports.paper_section: excluded %d of %d BUY row(s) in %s from entry slippage "
+                       "(%d with missing/non-numeric price, %d with missing/non-numeric/zero/negative ask)",
+                       excluded, n, dep, int(bad_price.sum()), int(bad_ask.sum()))
+    s = price[usable] / ask[usable] - 1
+    s = s[np.isfinite(s)]
+    return (float(s.mean() * 1e4) if len(s) else None), excluded
+
+
 def paper_section(dep: str, start: pd.Timestamp, end: pd.Timestamp) -> Dict[str, Any]:
     led = _ledger(dep)
     if not led:
@@ -163,8 +189,9 @@ def paper_section(dep: str, start: pd.Timestamp, end: pd.Timestamp) -> Dict[str,
            "malformed_decisions_skipped": len(malformed),
            "malformed_trades_skipped": bad_trades + non_dict}
     if len(buys) and "ask" in buys:
-        s = (buys["price"] / buys["ask"] - 1).dropna()
-        out["entry_slippage_vs_ask_bps_mean"] = float(s.mean() * 1e4) if len(s) else None
+        mean_bps, excluded = _entry_slippage_bps(dep, buys)
+        out["entry_slippage_vs_ask_bps_mean"] = mean_bps
+        out["entry_slippage_rows_excluded"] = excluded
     if len(trades):
         out["all_time"] = {**r_stats(trades["r_multiple"]), "evidence": evidence_status(trades["r_multiple"])}
     else:
