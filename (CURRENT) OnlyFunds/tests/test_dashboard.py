@@ -141,3 +141,46 @@ def test_equity_chart_plots_every_valid_time_in_mixed_formats():
 def test_equity_chart_without_time_column_uses_the_index():
     fig = dashboard.equity_chart(pd.DataFrame({"equity": [1.0, 2.0]}, index=[5, 6]))
     assert list(fig.data[0].x) == [5, 6]
+
+
+_TWO_TIMES = ["2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"]
+
+
+@pytest.mark.parametrize("raw", [["100", "20"], [100, "20"], ["100.0", 20]])
+def test_equity_chart_numeric_strings_give_numeric_peak(raw):
+    # A raw '20' > '100' gave a lexicographic peak; mixed int/str made cummax raise TypeError.
+    fig = dashboard.equity_chart(pd.DataFrame({"time": _TWO_TIMES, "equity": raw}))
+    traces = {t.name: t for t in fig.data}
+    assert list(traces["equity"].y) == [100.0, 20.0]
+    assert all(isinstance(v, float) for v in traces["equity"].y)
+    assert list(traces["peak"].y) == [100.0, 100.0]
+
+
+def test_equity_chart_string_drawdown_is_plotted_as_floats():
+    df = pd.DataFrame({"time": _TWO_TIMES, "equity": ["100", "80"], "drawdown_pct": ["0", "-20.5"]})
+    fig = dashboard.equity_chart(df)
+    dd = [t for t in fig.data if t.name == "drawdown %"][0]
+    assert list(dd.y) == [0.0, -20.5]
+    assert all(isinstance(v, float) for v in dd.y)
+
+
+def test_equity_chart_peak_ignores_non_default_index():
+    df = pd.DataFrame({"equity": ["5", "100", "20"]}, index=[30, 10, 20])
+    fig = dashboard.equity_chart(df)
+    assert list(fig.data[1].y) == [5.0, 100.0, 100.0]
+
+
+@pytest.mark.parametrize("col, frame", [
+    ("equity", {"time": _TWO_TIMES, "equity": ["100", "abc"]}),
+    ("equity", {"time": _TWO_TIMES, "equity": ["100", None]}),
+    ("equity", {"time": _TWO_TIMES, "equity": ["100", True]}),
+    ("drawdown_pct", {"time": _TWO_TIMES, "equity": [100, 90], "drawdown_pct": ["0", "inf"]}),
+])
+def test_equity_chart_non_numeric_values_still_raise(col, frame):
+    with pytest.raises(ValueError, match=rf"equity_chart: 1 of 2 value\(s\) in column '{col}' .*rows \[1\]"):
+        dashboard.equity_chart(pd.DataFrame(frame))
+
+
+def test_equity_chart_missing_drawdown_values_column_is_not_required():
+    fig = dashboard.equity_chart(pd.DataFrame({"time": _TWO_TIMES, "equity": ["1", "2"]}))
+    assert [t.name for t in fig.data] == ["equity", "peak"]

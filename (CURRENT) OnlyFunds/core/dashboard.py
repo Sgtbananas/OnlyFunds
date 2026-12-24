@@ -124,8 +124,11 @@ def _equity_times(times: pd.Series, chart: str = "equity_chart") -> pd.Series:
     return x
 
 
-def _finite_numbers(frame: pd.DataFrame, col: str) -> None:
-    """Raises ValueError naming ``col`` and the rows (by position) that are missing, not numeric or not finite:
+def _finite_numbers(frame: pd.DataFrame, col: str) -> pd.Series:
+    """Returns ``frame[col]`` as validated float64 values, so numeric strings are plotted and compared as numbers
+    (a raw '20' > '100' would give a wrong peak, and mixed int/str makes cummax raise TypeError).
+
+    Raises ValueError naming ``col`` and the rows (by position) that are missing, not numeric or not finite:
     cummax skips NaN and plotly drops it without a word."""
     if col not in frame.columns:
         raise ValueError(f"equity_chart: column {col!r} is missing; columns {list(frame.columns)}")
@@ -136,6 +139,7 @@ def _finite_numbers(frame: pd.DataFrame, col: str) -> None:
         raise ValueError(f"equity_chart: {len(bad)} of {len(values)} value(s) in column {col!r} are missing, not numeric "
                          f"or not finite: rows {bad[:20]}{' ...' if len(bad) > 20 else ''}, first bad value "
                          f"{values.iloc[bad[0]]!r}")
+    return numbers
 
 
 def equity_chart(equity: pd.DataFrame, title: str = "Equity", x_col: str = "time") -> go.Figure:
@@ -155,13 +159,12 @@ def equity_chart(equity: pd.DataFrame, title: str = "Equity", x_col: str = "time
     else:
         # Without x_col the index is the x axis, as before (a backtest's bar numbers are a valid axis).
         x = _equity_times(equity[x_col]) if x_col in equity else equity.index
-        for col in ("equity", "drawdown_pct") if with_dd else ("equity",):
-            _finite_numbers(equity, col)
-        fig.add_trace(go.Scatter(x=x, y=equity["equity"], name="equity", line=dict(color="#2980b9")), **pos)
-        peak = equity["equity"].cummax()
+        numbers = {col: _finite_numbers(equity, col) for col in (("equity", "drawdown_pct") if with_dd else ("equity",))}
+        fig.add_trace(go.Scatter(x=x, y=numbers["equity"], name="equity", line=dict(color="#2980b9")), **pos)
+        peak = numbers["equity"].cummax()
         fig.add_trace(go.Scatter(x=x, y=peak, name="peak", line=dict(color="gray", width=0.8, dash="dot")), **pos)
         if with_dd:
-            fig.add_trace(go.Scatter(x=x, y=equity["drawdown_pct"], name="drawdown %", fill="tozeroy",
+            fig.add_trace(go.Scatter(x=x, y=numbers["drawdown_pct"], name="drawdown %", fill="tozeroy",
                                      line=dict(color=DOWN, width=1)), row=2, col=1)
     fig.update_layout(title=title, height=420 if with_dd else 320, margin=dict(l=10, r=10, t=40, b=10))
     return fig
